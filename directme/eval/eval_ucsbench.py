@@ -2091,8 +2091,9 @@ def main():
     parser.add_argument("--qct_specialist", action="store_true",
                         help="ablation only, NOT part of the evaluated configuration: 3D-clustered counting specialist "
                              "(36 frames @ 896 px, temporal peaks, 3D instance deduplication) on counting questions. "
-                             "It gained on the 461 counting questions it was tuned on but was level with the general "
-                             "path on 288 other counting questions (+0.7pp, not significant), so it is off by default")
+                             "It was +2.2pp (not significant) over the general path on the 461 counting questions it was "
+                             "tuned on and level with it (-0.7pp, p = 0.87) on the 288 counting questions of four full-set "
+                             "shards, so it is off by default")
     parser.add_argument("--qct_visual_marks", action="store_true",
                         help="draw numbered 3D-cluster bounding boxes (#1, #2, ...) on counting keyframes under --qct_specialist")
     parser.add_argument("--qct_image_size", type=int, default=896,
