@@ -173,6 +173,134 @@ ROOM_ALIASES: dict[str, list[str]] = {
 }
 
 
+# Detector-label expansions for canonical OBJECT_ALIASES keys (used when
+# vocabulary-aware retrieval is enabled). Bridges canonical intent keys
+# ("sofa", "fridge", "fruit", "shoe", "bag", "trash_can", ...) to the raw
+# Objects365 detector class names ("Couch", "Refrigerator", "Apple", "Sneakers",
+# "Backpack", "Handbag/Satchel", "Trash bin Can", ...).
+LABEL_EXPANSIONS: dict[str, list[str]] = {
+    "cup":        ["cup", "mug", "coffee cup"],
+    "bottle":     ["bottle", "water bottle", "wine glass"],
+    "bowl":       ["bowl", "basin"],
+    "plate":      ["plate", "dish", "bowl"],
+    "phone":      ["phone", "cell phone", "telephone", "mobile"],
+    "laptop":     ["laptop", "computer", "notebook"],
+    "tv":         ["tv", "television", "monitor"],
+    "monitor":    ["monitor", "television", "tv", "screen"],
+    "chair":      ["chair", "stool", "bench", "couch"],
+    "table":      ["table", "desk", "dining table", "coffee table"],
+    "sofa":       ["sofa", "couch"],
+    "cabinet":    ["cabinet", "shelf", "cupboard", "drawer", "wardrobe", "closet"],
+    "shelf":      ["shelf", "cabinet", "bookshelf", "rack"],
+    "fridge":     ["fridge", "refrigerator"],
+    "stove":      ["stove", "oven", "microwave"],
+    "kettle":     ["kettle", "pot", "teapot"],
+    "trash":      ["trash", "trash bin", "trash can", "bin"],
+    "trash_can":  ["trash", "trash bin", "trash can", "bin"],
+    "bag":        ["bag", "backpack", "handbag", "satchel", "luggage", "briefcase", "suitcase"],
+    "handbag":    ["handbag", "satchel", "bag", "backpack"],
+    "fruit":      ["fruit", "apple", "banana", "orange", "grape", "pear", "peach",
+                   "watermelon", "strawberry", "lemon", "pineapple", "mango",
+                   "kiwi", "plum", "cherry", "tomato"],
+    "person":     ["person", "man", "woman", "boy", "girl"],
+    "shoe":       ["shoe", "shoes", "sneakers", "leather shoes", "boots",
+                   "slippers", "high heels", "sandals"],
+    "car":        ["car", "suv", "van", "truck", "sedan", "pickup", "taxi", "vehicle"],
+    "bicycle":    ["bicycle", "bike", "motorcycle"],
+    "picture":    ["picture", "frame", "painting", "poster"],
+    "blackboard": ["blackboard", "whiteboard", "board"],
+    "washing":    ["washing machine", "drying machine", "washer"],
+    "barrel":     ["barrel", "bucket"],
+    "trolley":    ["trolley", "cart", "stroller"],
+    "outlet":     ["power outlet", "outlet", "socket"],
+}
+
+# Extra query synonyms that map to detector classes when vocabulary-aware
+# retrieval is enabled (kept separate from OBJECT_ALIASES to preserve exact
+# default parse_query() behaviour).
+EXTRA_QUERY_SYNONYMS: dict[str, list[str]] = {
+    "person": [
+        "man", "men", "woman", "women", "girl", "boy", "child", "children",
+        "kid", "worker", "driver", "pedestrian", "passenger", "lady", "guy",
+        "friend", "colleague", "customer", "chef", "waiter", "staff", "rider",
+        "player", "someone", "somebody", "visitor", "tourist", "guard",
+    ],
+    "couch": ["sofa", "couch", "loveseat", "armchair"],
+    "refrigerator": ["fridge", "refrigerator", "freezer"],
+    "potted plant": ["plant", "flower", "tree", "pot plant", "potted plant", "vase"],
+    "lamp": ["lamp", "light", "ceiling light", "floor lamp", "desk lamp", "chandelier"],
+    "pot": ["pot", "pan", "frying pan", "skillet", "wok", "saucepan"],
+    "cutting board": ["cutting board", "chopping board"],
+    "luggage": ["suitcase", "luggage", "trunk"],
+    "umbrella": ["umbrella", "parasol"],
+    "clock": ["clock", "wall clock", "watch"],
+    "pillow": ["pillow", "cushion"],
+    "blanket": ["blanket", "quilt", "sheet", "bedsheet"],
+    "curtain": ["curtain", "drape", "blind", "window"],
+    "faucet": ["faucet", "tap", "sink"],
+    "sculpture": ["sculpture", "statue", "figurine"],
+    "stairs": ["stairs", "staircase", "stairway", "step", "escalator"],
+}
+
+_LABEL_STOPWORDS = frozenset({
+    "other", "and", "the", "with", "for", "of", "in", "on", "to", "or",
+    "thing", "things", "item", "items", "object", "objects", "stuff",
+    "one", "two", "can", "set", "top", "side", "part", "left", "right",
+})
+
+
+def expand_intent_labels(labels: list[str]) -> list[str]:
+    """Expand canonical intent labels to all detector-vocabulary tokens."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for lbl in labels:
+        candidates = [lbl] + LABEL_EXPANSIONS.get(lbl, []) + OBJECT_ALIASES.get(lbl, [])
+        for c in candidates:
+            cn = c.lower().strip()
+            if cn and cn not in seen and not _has_cjk(cn):
+                seen.add(cn)
+                out.append(cn)
+    return out
+
+
+def label_tokens_from_node_label(semantic_label: str) -> list[str]:
+    """Extract clean matchable English phrases from an Objects365 node label.
+
+    Examples:
+        "Bowl/Basin" -> ["bowl", "basin"]
+        "Trash bin Can" -> ["trash bin can", "trash bin", "trash can"]
+        "Handbag/Satchel" -> ["handbag", "satchel"]
+        "Dining Table" -> ["dining table", "table"]
+    """
+    raw = (semantic_label or "").strip().lower()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = " ".join(tok.split())
+        if len(t) >= 3 and t not in _LABEL_STOPWORDS and t not in seen:
+            seen.add(t)
+            tokens.append(t)
+
+    parts = [p.strip() for p in re.split(r"[/,()]+", raw) if p.strip()]
+    for part in parts:
+        _add(part)
+        words = [w for w in re.split(r"\s+", part) if w]
+        if len(words) >= 2:
+            # Head noun (last word) for compound Objects365 classes such as
+            # "Dining Table" -> "table", "Cell Phone" -> "phone",
+            # "Leather Shoes" -> "shoes", "Potted Plant" -> "plant".
+            head = words[-1]
+            if head not in {"machine", "box", "board", "can", "stand", "rack", "paper", "wear", "maker"}:
+                _add(head)
+            if len(words) == 3 and words[0] == "trash":
+                _add("trash bin")
+                _add("trash can")
+    return tokens
+
+
 def register_object_aliases(extra: dict[str, list[str]]) -> None:
     """Globally extend the default alias table.
 

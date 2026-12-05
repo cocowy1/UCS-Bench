@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from directme.config import DirectMeConfig
-from directme.geometry.unprojection import unproject_bbox_center, unproject_mask_centroid
+from directme.geometry.unprojection import intrinsics_in_image_pixels, unproject_bbox_center, unproject_mask_centroid
 from directme.mapping.pose_propagation import ChunkPosePropagator, PosePropagationResult
 from directme.retrieval.pose_lookup import pose_record_from_se3
 from directme.mapping.place_induction import induce_places
@@ -232,13 +232,16 @@ class OfflineMappingEngine:
 
         self._last_accepted_world_poses = list(pose_result.world_poses)
         events: list[MappingEvent] = []
+        n_unlocalized = 0
         for frame_perception, world_pose in zip(perception.frames, pose_result.world_poses):
             pose_conf = float(frame_perception.frame.metadata.get("pose_confidence", 1.0))
             for obj in frame_perception.objects:
                 p_cam = self._object_camera_point(obj, frame_perception)
-                if p_cam is None:
-                    continue
-                if not np.all(np.isfinite(p_cam)):
+                if p_cam is None or not np.all(np.isfinite(p_cam)):
+                    # No depth/intrinsics, an empty depth window, or a box that
+                    # does not fit the depth grid. Counted and reported below
+                    # instead of being localized at some unrelated pixel.
+                    n_unlocalized += 1
                     continue
                 p_world = world_pose.transform_points(p_cam)
                 node, action = self.graph.upsert_object(
@@ -265,6 +268,13 @@ class OfflineMappingEngine:
                         p_world=np.asarray(p_world, dtype=float).tolist(),
                     )
                 )
+        if n_unlocalized:
+            print(
+                f"[mapping] chunk {perception.chunk_id}: {n_unlocalized} detection(s) could not be "
+                "localized (no depth/intrinsics, empty depth window, or box outside the depth map)",
+                flush=True,
+            )
+        self._record_geometry(perception)
         return events, ChunkReport(
             chunk_id=perception.chunk_id,
             accepted=True,
@@ -272,19 +282,48 @@ class OfflineMappingEngine:
             n_events=len(events),
         )
 
+    def _record_geometry(self, perception: ChunkPerception) -> None:
+        """Persist the pixel grids and intrinsics used for unprojection.
+
+        Stored under ``graph.metadata["geometry"][chunk_id]`` so downstream
+        tools (e.g. the scene-graph inspector) can reproject the saved points
+        with the real intrinsics instead of assuming a field of view.
+        """
+        assert self.graph is not None
+        intrinsics_seen: list[np.ndarray] = []
+        for fp in perception.frames:
+            if fp.depth is None or fp.intrinsics is None:
+                continue
+            k = np.asarray(fp.intrinsics, dtype=float)
+            if fp.image_to_depth is not None:
+                k = intrinsics_in_image_pixels(k, fp.image_to_depth)
+            intrinsics_seen.append(k)
+            if len(intrinsics_seen) == 1:
+                self.graph.metadata.setdefault("geometry", {})[str(perception.chunk_id)] = {
+                    "image_size": fp.frame.metadata.get("image_size"),
+                    "depth_size": [int(fp.depth.shape[1]), int(fp.depth.shape[0])],
+                    "image_to_depth": None if fp.image_to_depth is None else np.asarray(fp.image_to_depth).tolist(),
+                }
+        if intrinsics_seen:
+            self.graph.metadata["geometry"][str(perception.chunk_id)]["intrinsics_image_px"] = np.median(
+                np.stack(intrinsics_seen), axis=0
+            ).tolist()
+
     @staticmethod
     def _object_camera_point(obj: ObjectObservation, fp: FramePerception) -> np.ndarray | None:
         if obj.p_cam is not None:
             return np.asarray(obj.p_cam, dtype=float).reshape(3)
         if fp.depth is not None and fp.intrinsics is not None:
+            # fp.depth / fp.intrinsics live on the depth backend's pixel grid,
+            # obj.mask / obj.bbox_xyxy in image pixels; image_to_depth reconciles them.
             if obj.mask is not None:
                 try:
-                    return unproject_mask_centroid(obj.mask, fp.depth, fp.intrinsics)
+                    return unproject_mask_centroid(obj.mask, fp.depth, fp.intrinsics, image_to_depth=fp.image_to_depth)
                 except ValueError:
                     pass
             if obj.bbox_xyxy is not None:
                 try:
-                    return unproject_bbox_center(obj.bbox_xyxy, fp.depth, fp.intrinsics)
+                    return unproject_bbox_center(obj.bbox_xyxy, fp.depth, fp.intrinsics, image_to_depth=fp.image_to_depth)
                 except ValueError:
                     return None
         return None

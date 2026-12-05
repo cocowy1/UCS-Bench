@@ -37,7 +37,11 @@ import torch
 from PIL import Image
 from tqdm.auto import tqdm
 
-from transformers import AutoModelForVision2Seq, AutoProcessor
+try:
+    from transformers import AutoModelForImageTextToText as _AutoVLMModel
+except ImportError:
+    from transformers import AutoModelForVision2Seq as _AutoVLMModel
+from transformers import AutoProcessor
 from qwen_vl_utils import process_vision_info
 
 
@@ -594,7 +598,7 @@ def main():
 
     print(f"[INFO] Loading Qwen VL model & processor: {args.model_path}")
 
-    model = AutoModelForVision2Seq.from_pretrained(
+    model = _AutoVLMModel.from_pretrained(
         args.model_path,
         torch_dtype=torch.bfloat16,
         device_map="auto",

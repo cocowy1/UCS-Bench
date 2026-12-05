@@ -13,6 +13,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,11 @@ def _as_point(p: Any) -> np.ndarray:
     return arr
 
 
+# Label normalisation is a pure function of the string and sits inside the
+# per-observation association loop, which visits every node of the graph; the
+# cache keeps that loop from re-running the regexes tens of millions of times
+# on long videos (30k nodes x 15 detections per frame).
+@lru_cache(maxsize=None)
 def _norm_label(label: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", " ", label.lower())).strip()
 
@@ -39,6 +45,7 @@ def _token_set(label: str) -> set[str]:
     return set(_norm_label(label).split())
 
 
+@lru_cache(maxsize=None)
 def _semantic_compatible(a: str, b: str) -> bool:
     na, nb = _norm_label(a), _norm_label(b)
     if not na or not nb:
@@ -577,24 +584,26 @@ class SceneGraph:
     def build_edges(self, k: int = 5, max_distance_m: float = 2.0) -> None:
         self.edges = []
         nodes = list(self.nodes.values())
-        for src in nodes:
-            distances: list[tuple[float, EntityNode]] = []
-            for dst in nodes:
-                if src.node_id == dst.node_id:
-                    continue
-                d = float(np.linalg.norm(src.p_world - dst.p_world))
-                if d <= max_distance_m:
-                    distances.append((d, dst))
-            for d, dst in sorted(distances, key=lambda x: x[0])[:k]:
-                self.edges.append(
-                    {
-                        "source": src.node_id,
-                        "target": dst.node_id,
-                        "relation": "near",
-                        "distance_m": round(d, 3),
-                        "reference_frame": self.reference_frame,
-                    }
-                )
+        if nodes:
+            # One vectorised distance row per node. The pairwise Python loop
+            # this replaces is O(N^2) and took hours on 30k-node graphs; the
+            # result is unchanged: neighbours within ``max_distance_m``, nearest
+            # first, ties in node order (stable sort), at most ``k`` of them.
+            points = np.stack([node.p_world for node in nodes])
+            for i, src in enumerate(nodes):
+                dist = np.sqrt(((points - points[i]) ** 2).sum(axis=1))
+                dist[i] = np.inf  # a node is never its own neighbour
+                within = np.flatnonzero(dist <= max_distance_m)
+                for j in within[np.argsort(dist[within], kind="stable")[:k]]:
+                    self.edges.append(
+                        {
+                            "source": src.node_id,
+                            "target": nodes[j].node_id,
+                            "relation": "near",
+                            "distance_m": round(float(dist[j]), 3),
+                            "reference_frame": self.reference_frame,
+                        }
+                    )
         # Add object→place edges for nodes that have been assigned a place_id.
         for node in nodes:
             if node.place_id and node.place_id in self.place_nodes:

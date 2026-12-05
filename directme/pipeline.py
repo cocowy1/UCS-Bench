@@ -85,10 +85,17 @@ class QwenVLGenerator(LocalVLMGenerator):
             image = image.resize((int(w * s), int(h * s)), resample=3)
         return image
 
-    def answer_multimodal(self, system_prompt: str, text: str, images: list) -> str:
+    def answer_multimodal(
+        self,
+        system_prompt: str,
+        text: str,
+        images: list,
+        max_image_size: int | None = None,
+    ) -> str:
         import torch
 
-        images_resized = [self._resize(img.convert("RGB"), self.max_image_size) for img in images]
+        limit = int(max_image_size) if max_image_size is not None else self.max_image_size
+        images_resized = [self._resize(img.convert("RGB"), limit) for img in images]
 
         user_content: list[dict] = [
             {"type": "image", "image": img} for img in images_resized

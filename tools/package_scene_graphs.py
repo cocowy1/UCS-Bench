@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 
@@ -61,6 +62,30 @@ def relativize_graph(data: dict, frames_root: Path) -> tuple[dict, int, int]:
     return data, n_rel, n_abs
 
 
+def _build_notes(run_dir: Path, data: dict) -> dict:
+    """Build facts worth publishing per video.
+
+    ``chunk_size`` comes from the build marker written by
+    ``tools/build_missing_graphs.py`` (``<time> chunk=<n> frames=<n>``), and
+    the pose numbers from the graph itself: the DA3 pose validator can reject
+    whole chunks on clips with camera-pose jumps, so a graph may cover only
+    part of its video (or be empty) even though the build completed.
+    """
+    notes: dict = {}
+    marker = run_dir / "BUILD_OK"
+    if marker.exists():
+        m = re.search(r"chunk=(\d+)", marker.read_text(encoding="utf-8"))
+        if m:
+            notes["chunk_size"] = int(m.group(1))
+    telemetry = data.get("metadata", {}).get("drift_telemetry", {}) or {}
+    if "n_chunks_seen" in telemetry:
+        notes["n_chunks_seen"] = telemetry["n_chunks_seen"]
+    if "n_chunks_rejected" in telemetry:
+        notes["n_chunks_rejected"] = telemetry["n_chunks_rejected"]
+    notes["n_pose_frames"] = len(data.get("metadata", {}).get("ego_pose_timeline", []) or [])
+    return notes
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--graph_root", required=True,
@@ -69,6 +94,10 @@ def main() -> None:
                         help="frames root the relative paths should be relative to")
     parser.add_argument("--out", required=True, help="release output directory")
     parser.add_argument("--schema_name", default="directme.scene_graph.v2")
+    parser.add_argument("--version_label", default="",
+                        help="release version recorded in the manifest (e.g. v2)")
+    parser.add_argument("--readme", default="",
+                        help="use this file as README.md instead of the built-in template")
     args = parser.parse_args()
 
     from directme.mapping.scene_graph import SceneGraph
@@ -81,9 +110,11 @@ def main() -> None:
     manifest: list[dict] = []
     n_done = 0
     for uid_dir in sorted(p for p in graph_root.iterdir() if p.is_dir()):
-        src = uid_dir / "directme_mapping_run" / "scene_graph.json"
+        run_dir = uid_dir / "directme_mapping_run"
+        src = run_dir / "scene_graph.json"
         if not src.exists():
             src = uid_dir / "scene_graph.json"
+            run_dir = uid_dir
         if not src.exists():
             continue
 
@@ -104,34 +135,33 @@ def main() -> None:
             print(f"[warn] {uid_dir.name}: packaged graph failed to load: {exc}")
             n_nodes = n_edges = -1
 
-        manifest.append(
-            {
-                "uid": uid_dir.name,
-                "path": str(dst.relative_to(out)),
-                "schema": data.get("schema_version", args.schema_name),
-                "n_nodes": n_nodes,
-                "n_edges": n_edges,
-                "n_place_nodes": len(data.get("place_nodes", {})),
-                "n_keyframes_relativized": n_rel,
-            }
-        )
+        entry = {
+            "uid": uid_dir.name,
+            "path": str(dst.relative_to(out)),
+            "schema": data.get("schema_version", args.schema_name),
+            "n_nodes": n_nodes,
+            "n_edges": n_edges,
+            "n_place_nodes": len(data.get("place_nodes", {})),
+            "n_keyframes_relativized": n_rel,
+        }
+        entry.update(_build_notes(run_dir, data))
+        manifest.append(entry)
         n_done += 1
         if n_done % 50 == 0:
             print(f"[pack] {n_done} graphs packaged")
 
+    header = {
+        "name": "ucsbench_directme_scene_graphs",
+        "schema": args.schema_name,
+        "frames_root_layout": "<frames_root>/<uid>/frame_XXXXXX.png",
+        "keyframe_path_convention": "relative to frames_root",
+    }
+    if args.version_label:
+        header["version"] = args.version_label
+    header["n_videos"] = len(manifest)
+    header["entries"] = manifest
     (out / "manifest.json").write_text(
-        json.dumps(
-            {
-                "name": "ucsbench_directme_scene_graphs",
-                "schema": args.schema_name,
-                "frames_root_layout": "<frames_root>/<uid>/frame_XXXXXX.png",
-                "keyframe_path_convention": "relative to frames_root",
-                "n_videos": len(manifest),
-                "entries": manifest,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
+        json.dumps(header, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -187,6 +217,8 @@ excluded when answering that question. Graphs built with v0.6+ persist
 the question-time filter to node existence, positions, keyframes, and
 timelines.
 """
+    if args.readme:
+        readme = Path(args.readme).read_text(encoding="utf-8")
     (out / "README.md").write_text(readme, encoding="utf-8")
 
     print(f"[done] packaged {len(manifest)} graphs → {out}")

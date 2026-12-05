@@ -76,6 +76,71 @@ class Scal3RFrameOutput:
     depth: np.ndarray | None = None
     intrinsics: np.ndarray | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 3x3 mapping from staged-image pixels onto SCAL3R's processed grid, where
+    # ``depth`` and ``intrinsics`` live (see :func:`scal3r_image_to_depth`).
+    image_to_depth: np.ndarray | None = None
+
+
+def scal3r_image_to_depth(
+    image_size: tuple[int, int],
+    depth_size: tuple[int, int],
+    align: int = 14,
+) -> np.ndarray:
+    """Pixel mapping from the staged input image to SCAL3R's processed image.
+
+    SCAL3R (``scal3r.utils.image_utils``) resizes the input so that it *covers*
+    the target size — each axis independently rounded to a multiple of
+    ``align`` — and then centre-crops around the principal point, which for
+    image-only input sits at the image centre.  So the processed frame is a
+    slightly anisotropic resize plus a crop: for 1920x1080 input it is 518x280
+    and the top/bottom ~26 input rows are outside it.  Both sizes are
+    ``(width, height)``.
+    """
+    (w_img, h_img), (w_d, h_d) = (int(image_size[0]), int(image_size[1])), (int(depth_size[0]), int(depth_size[1]))
+    ratio = max(h_d / h_img, w_d / w_img)
+    resized_w = max(align, round(w_img * ratio / align) * align)
+    resized_h = max(align, round(h_img * ratio / align) * align)
+    off_w = round(resized_w / 2) - w_d // 2
+    off_h = round(resized_h / 2) - h_d // 2
+    return np.array(
+        [[resized_w / w_img, 0.0, -off_w], [0.0, resized_h / h_img, -off_h], [0.0, 0.0, 1.0]],
+        dtype=float,
+    )
+
+
+def _frame_image_size(frame: VideoFrame) -> tuple[int, int] | None:
+    """``(width, height)`` of a staged frame, from memory or the file header."""
+    if frame.image is not None:
+        arr = np.asarray(frame.image)
+        return int(arr.shape[1]), int(arr.shape[0])
+    if frame.image_path:
+        try:
+            from PIL import Image
+
+            with Image.open(frame.image_path) as im:
+                return int(im.size[0]), int(im.size[1])
+        except Exception:
+            return None
+    return None
+
+
+def _check_processed_principal_point(intrinsics: np.ndarray | None, depth_size: tuple[int, int]) -> None:
+    """Guard the assumption behind :func:`scal3r_image_to_depth`.
+
+    With image-only input SCAL3R centres the principal point of its processed
+    image.  If it ever reports otherwise, the preprocessing assumed above no
+    longer holds and the mapping would silently misplace every detection.
+    """
+    if intrinsics is None:
+        return
+    w_d, h_d = depth_size
+    cx, cy = float(intrinsics[0, 2]), float(intrinsics[1, 2])
+    if abs(cx - w_d / 2) > 1.5 or abs(cy - h_d / 2) > 1.5:
+        raise ValueError(
+            f"SCAL3R reported principal point ({cx:.1f}, {cy:.1f}) off the centre of its "
+            f"{w_d}x{h_d} processed image; the cover-resize + centre-crop model behind "
+            "scal3r_image_to_depth does not hold for this run"
+        )
 
 
 def _numeric_sort_key(path: Path) -> tuple[int, str]:
@@ -514,7 +579,7 @@ class Scal3RDepthPoseAdapter:
         precomputed_dir = self._precomputed_dir_for_chunk(chunk_id)
         if precomputed_dir is not None:
             chunk_output = self.reader.read(precomputed_dir, expected_frames=len(frames))
-            return self._to_frame_outputs(chunk_output)
+            return self._to_frame_outputs(chunk_output, [_frame_image_size(f) for f in frames])
 
         base_tmp: tempfile.TemporaryDirectory[str] | None = None
         if self.work_dir is None:
@@ -536,30 +601,44 @@ class Scal3RDepthPoseAdapter:
                 _ensure_rgb_frame_path(frame, input_dir / f"{local_idx:06d}.png")
             self.runner.run(input_dir, output_dir, tag=f"directme_chunk_{chunk_id:06d}")
             chunk_output = self.reader.read(output_dir, expected_frames=len(frames))
-            return self._to_frame_outputs(chunk_output)
+            return self._to_frame_outputs(chunk_output, [_frame_image_size(f) for f in frames])
         finally:
             if base_tmp is not None and not self.keep_work_dir:
                 base_tmp.cleanup()
 
     @staticmethod
-    def _to_frame_outputs(chunk_output: Scal3RChunkOutput) -> list[Scal3RFrameOutput]:
+    def _to_frame_outputs(
+        chunk_output: Scal3RChunkOutput,
+        image_sizes: list[tuple[int, int] | None] | None = None,
+    ) -> list[Scal3RFrameOutput]:
         n = len(chunk_output.poses_local)
         out: list[Scal3RFrameOutput] = []
         for i in range(n):
+            depth = chunk_output.depth_maps[i] if chunk_output.depth_maps is not None else None
+            intrinsics = chunk_output.intrinsics[i] if chunk_output.intrinsics is not None else None
+            image_to_depth = None
+            if depth is not None:
+                if image_sizes is None or image_sizes[i] is None:
+                    raise ValueError(
+                        f"cannot read the size of staged frame {i}; needed to map detection "
+                        "pixels onto the SCAL3R depth grid"
+                    )
+                depth_size = (int(depth.shape[1]), int(depth.shape[0]))
+                image_to_depth = scal3r_image_to_depth(image_sizes[i], depth_size)
+                _check_processed_principal_point(intrinsics, depth_size)
             out.append(
                 Scal3RFrameOutput(
                     pose_local=chunk_output.poses_local[i],
                     pose_confidence=chunk_output.pose_confidences[i],
-                    depth=chunk_output.depth_maps[i] if chunk_output.depth_maps is not None else None,
-                    intrinsics=chunk_output.intrinsics[i]
-                    if chunk_output.intrinsics is not None
-                    else None,
+                    depth=depth,
+                    intrinsics=intrinsics,
                     metadata={
                         **chunk_output.metadata,
                         "pose_scale": chunk_output.pose_scales[i]
                         if i < len(chunk_output.pose_scales)
                         else 1.0,
                     },
+                    image_to_depth=image_to_depth,
                 )
             )
         return out
@@ -636,6 +715,7 @@ class Scal3RComposedBackend(PerceptionBackend):
                 **geom.metadata,
                 "pose_confidence": geom.pose_confidence,
                 "low_confidence": geom.pose_confidence < self.min_pose_confidence,
+                "image_size": [int(image.shape[1]), int(image.shape[0])],
             }
             outputs.append(
                 FramePerception(
@@ -651,6 +731,7 @@ class Scal3RComposedBackend(PerceptionBackend):
                     depth=geom.depth,
                     objects=objects,
                     scene_tag=scene_tag,
+                    image_to_depth=geom.image_to_depth,
                 )
             )
 

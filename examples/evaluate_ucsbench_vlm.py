@@ -1,573 +1,564 @@
 #!/usr/bin/env python3
 """UCS-Bench evaluation with DirectMe + VLM (public reproduction entrypoint).
 
-This script runs the DirectMe evaluation pipeline on UCS-Bench and is kept
-**behaviourally aligned** with the internal evaluator
-(``directme.eval.eval_ucsbench``):
+The evidence half of this script is the internal evaluator's
+(``directme.eval.eval_ucsbench``): for every question it calls
+``prepare_question_evidence`` for the causal graph retrieval, the spatial-prior
+text, frame selection and the multiple-choice prompt. Only generation is
+implemented here (local Transformers or an OpenAI-compatible endpoint), so this
+script and ``directme/eval/eval_ucsbench.py`` with the same switches show the
+VLM the same prompt and the same frames.
 
-1. Load pre-built scene graphs (one per video).
-2. For each question: resolve the ego pose at the question timestamp and
-   retrieve the relevant subgraph **causally** (only observations at/before
-   the question time).
-3. Build the same "spatial memory prior" text as the internal eval and
-   CLIP-rerank the graph keyframes against the question (top-32). When too
-   few keyframes survive, fill up with CLIP-selected original video frames
-   from before the question time so the VLM always has visual evidence.
-4. Assemble the multiple-choice prompt (graph = auxiliary evidence, verify
-   against frames) and send it to the VLM.
-5. Parse the answer, compare with ground truth, report per-dimension and
-   overall accuracy.
+Per question:
+1. Resolve the ego pose at the question timestamp and retrieve the subgraph
+   causally (only observations at/before the question time).
+2. Build the spatial-memory prior text from the retrieved nodes.
+3. Select frames: recent anchors up to the question time, a uniform temporal
+   backbone over the clip so far, and CLIP-reranked graph keyframes, in
+   chronological order.
+4. Send the prompt and frames to the VLM, parse the option letter and compare
+   it with the ground truth.
 
-Prerequisites
--------------
+Inputs
+------
+Questions, in one of two forms (pass exactly one):
 
-* Pre-built scene graphs: run the offline pipeline on each UCS-Bench video::
-
-    python examples/run_real_pipeline.py \
-        --frames /data/ucsbench/video_001/frames \
-        --out /data/ucsbench/graphs/video_001 \
-        --classes "cup,phone,bottle,chair,table,sink,fridge,..." \
-        --storage-backend json
-
-* UCS-Bench annotation file (JSONL), one JSON object per line with fields::
+* ``--qa_dir``: the UCS-Bench annotation directory (``MC_QAs_v20``), the input
+  the internal evaluator takes;
+* ``--questions``: a JSONL file, one object per line::
 
     {
-      "video_uid":       "video_001",        # must match a subdir name in --graphs-dir
+      "video_uid":       "video_001",        # must match a scene-graph directory
       "query_timestamp": 81.0,               # seconds into the video
       "question":        "Where is the vending machine relative to me?",
-      "options":         ["A. On your left", "B. Behind you", ...],  # 5-way MC
+      "options":         ["A. On your left", "B. Behind you", ...],
       "answer_idx":      2,                  # 0-based index of the correct option
       "dimension":       "position_orientation"
     }
 
-* ``--frames-root`` should point at the extracted 1-fps frames
-  (``<frames-root>/<video_uid>/frame_XXXXXX.png``). Graphs built on another
-  machine store absolute keyframe paths; this root lets the script re-locate
-  them (see ``directme.datasets.frame_paths``).
+Scene graphs: ``--graphs-dir`` holds one graph per video, either
+``<graphs-dir>/<video_uid>/scene_graph.json`` (the layout of the released
+UCS-Bench graphs) or ``<graphs-dir>/<video_uid>.json``. Graphs are loaded one
+video at a time.
+
+``--frames-root`` points at the extracted 1-fps frames
+(``<frames-root>/<video_uid>/frame_XXXXXX.png``). Graphs built on another
+machine store absolute keyframe paths; this root lets the script re-locate them
+(see ``directme.datasets.frame_paths``).
 
 Usage
 -----
+The defaults are the configuration reported for UCS-Bench (128 frames,
+enhanced retrieval, clean prior). Local Transformers::
 
-Via OpenAI-compatible API (vLLM serving Qwen3-VL)::
-
-    python examples/evaluate_ucsbench_vlm.py \
-        --questions /data/ucsbench/questions.jsonl \
-        --graphs-dir /data/ucsbench/graphs \
-        --frames-root /data/ucsbench/data_frames_1fps \
-        --backend openai \
-        --model qwen3-vl-8b-instruct \
-        --base-url http://localhost:8000/v1 \
+    python examples/evaluate_ucsbench_vlm.py \\
+        --qa_dir /data/UCS-Bench/MC_QAs_v20 \\
+        --graphs-dir /data/UCS-Bench/graphs_v2 \\
+        --frames-root /data/UCS-Bench/data_frames_1fps \\
+        --backend transformers --model Qwen/Qwen3-VL-8B-Instruct \\
+        --clip-model ckpts/clip-vit-base-patch32 \\
         --out results/directme_qwen3vl.json
 
-Via local Transformers::
+OpenAI-compatible endpoint (for example vLLM serving Qwen3-VL)::
 
-    python examples/evaluate_ucsbench_vlm.py \
-        --questions /data/ucsbench/questions.jsonl \
-        --graphs-dir /data/ucsbench/graphs \
-        --frames-root /data/ucsbench/data_frames_1fps \
-        --backend transformers \
-        --model Qwen/Qwen3-VL-8B-Instruct \
-        --clip-model ckpts/clip-vit-base-patch32 \
+    python examples/evaluate_ucsbench_vlm.py \\
+        --questions /data/UCS-Bench/questions.jsonl \\
+        --graphs-dir /data/UCS-Bench/graphs_v2 \\
+        --frames-root /data/UCS-Bench/data_frames_1fps \\
+        --backend openai --model qwen3-vl-8b-instruct \\
+        --base-url http://localhost:8000/v1 --api-key EMPTY \\
+        --clip-model ckpts/clip-vit-base-patch32 \\
         --out results/directme_qwen3vl.json
+
+The behaviour of the first release (32 CLIP-reranked graph keyframes,
+prior-first prompt) is ``--no-enhanced-retrieval --no-clean-prior
+--max-keyframes 32``.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
 import re
 import sys
 import time
-from collections import defaultdict
+import traceback
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
 
-
-def _load_graphs(graphs_dir: str) -> dict[str, Any]:
-    """Load all scene graphs from a directory (one .json per video_uid)."""
-    from directme.mapping.scene_graph import SceneGraph
-
-    graphs: dict[str, SceneGraph] = {}
-    gdir = Path(graphs_dir)
-    for p in sorted(gdir.rglob("scene_graph.json")):
-        vid = p.parent.name
-        graphs[vid] = SceneGraph.load_json(p)
-    # Also handle flat layout: graphs_dir/video_001.json
-    for p in sorted(gdir.glob("*.json")):
-        vid = p.stem
-        if vid not in graphs:
-            graphs[vid] = SceneGraph.load_json(p)
-    return graphs
+LETTERS = "ABCDE"
 
 
-def _load_questions(path: str) -> list[dict[str, Any]]:
-    """Load UCS-Bench questions from JSONL."""
+# ---------------------------------------------------------------------------
+# Questions
+# ---------------------------------------------------------------------------
+
+def _strip_option_letter(text: str) -> str:
+    return re.sub(r"^[A-E][.)]\s*", "", str(text))
+
+
+def load_questions_native(qa_dir: str) -> list[dict[str, Any]]:
+    """UCS-Bench annotation directory, read exactly like the internal evaluator reads it."""
+    from directme.eval.eval_ucsbench import load_qa_items_from_dir
+
     rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+    for qa_items in load_qa_items_from_dir(qa_dir).values():
+        for qa in qa_items:
+            rows.append({
+                "video_uid": qa.video_uid,
+                "qid": qa.qid,
+                "question": qa.question,
+                "options": dict(qa.options),
+                "timestamp": qa.question_timestamp,
+                "answer_label": qa.answer_label,
+                "category": qa.category,
+                "subcategory": qa.subcategory,
+            })
     return rows
 
 
-def _get_vlm_answer(
-    system: str,
-    parts: list[dict[str, Any]],
-    backend: str,
-    model: str,
-    base_url: str | None,
-    api_key: str | None,
-    max_new_tokens: int = 32,
-    _vlm_cache: dict[str, Any] = {},
-) -> str:
-    """Send a prompt to the VLM and return the raw response text."""
+def load_questions_jsonl(path: str) -> list[dict[str, Any]]:
+    """JSONL questions (see the module docstring) in the internal item format."""
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line_no, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            q = json.loads(line)
+            options_raw = q.get("options", [])
+            if isinstance(options_raw, dict):
+                options = {str(k).strip().upper()[:1]: str(v) for k, v in options_raw.items()}
+            else:
+                options = {LETTERS[i]: _strip_option_letter(o) for i, o in enumerate(options_raw)}
+            if not options:
+                raise ValueError(f"{path}:{line_no}: a question needs options")
+            if len(options) > len(LETTERS):
+                raise ValueError(f"{path}:{line_no}: at most {len(LETTERS)} options are supported")
+            gt_idx = q.get("answer_idx", q.get("correct_idx"))
+            answer_label = str(q.get("answer_label") or "").strip().upper()
+            if not answer_label and gt_idx is not None:
+                answer_label = LETTERS[int(gt_idx)]
+            rows.append({
+                "video_uid": str(q["video_uid"]),
+                "qid": str(q.get("qid", "")),
+                "question": q["question"],
+                "options": options,
+                "timestamp": float(q.get("query_timestamp", q.get("timestamp", 0.0))),
+                "answer_label": answer_label,
+                "category": str(q.get("dimension") or "unknown"),
+                "subcategory": str(q.get("subcategory") or ""),
+            })
+    return rows
 
-    if backend == "openai":
-        import base64
-        import mimetypes
-        from openai import OpenAI
 
-        client = _vlm_cache.get("client")
-        if client is None:
-            client = OpenAI(api_key=api_key or "EMPTY", base_url=base_url)
-            _vlm_cache["client"] = client
+def group_by_video(rows: list[dict[str, Any]]) -> "OrderedDict[str, list[dict[str, Any]]]":
+    """Questions per video, in order of first appearance; by question time within a video.
 
-        content: list[dict] = []
-        for part in parts:
-            if part["type"] == "text":
-                content.append({"type": "text", "text": part["text"]})
-            elif part["type"] == "image":
-                p = Path(part["path"])
-                if p.exists():
-                    mime, _ = mimetypes.guess_type(str(p))
-                    if mime and mime.startswith("image/"):
-                        data = base64.b64encode(p.read_bytes()).decode()
-                        content.append({
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{mime};base64,{data}"},
-                        })
+    The internal evaluator answers a video's questions in question-time order
+    with one CLIP feature cache per video; doing the same keeps the two runs
+    comparable frame for frame.
+    """
+    groups: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for r in rows:
+        groups.setdefault(r["video_uid"], []).append(r)
+    for video_rows in groups.values():
+        video_rows.sort(key=lambda r: r["timestamp"])
+    return groups
 
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": content},
-            ],
+
+def question_key(r: dict[str, Any]) -> tuple:
+    """Identifies a question in the input rows (``timestamp``) and in saved predictions (``query_timestamp``)."""
+    ts = r["timestamp"] if "timestamp" in r else r["query_timestamp"]
+    return (r["video_uid"], r.get("qid") or r["question"], round(float(ts), 3))
+
+
+# ---------------------------------------------------------------------------
+# VLM
+# ---------------------------------------------------------------------------
+
+def _png_data_url(image) -> str:
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+class VLMBackend:
+    """Answers one prompt with a list of frames; the frames come before the text."""
+
+    def __init__(self, backend: str, model: str, base_url: str | None, api_key: str | None,
+                 max_new_tokens: int, max_image_size: int, device_map: str = "cuda") -> None:
+        self.backend = backend
+        self.model = model
+        self.max_new_tokens = max_new_tokens
+        self.max_image_size = max_image_size
+        self._generator = None
+        self._client = None
+        if backend == "transformers":
+            # The generator of the internal evaluator: same loading, same image
+            # resizing (longest side <= max_image_size), same greedy decoding.
+            from directme.pipeline import QwenVLGenerator
+
+            print(f"[vlm] Loading {model} ...")
+            self._generator = QwenVLGenerator(
+                model_path=model, device_map=device_map,
+                max_new_tokens=max_new_tokens, max_image_size=max_image_size,
+            )
+        elif backend == "openai":
+            from openai import OpenAI
+
+            self._client = OpenAI(api_key=api_key or "EMPTY", base_url=base_url)
+        else:
+            raise ValueError(f"Unknown backend: {backend}")
+
+    def answer(self, prompt: str, images: list) -> str:
+        if self._generator is not None:
+            return self._generator.answer_multimodal("", prompt, images)
+
+        from directme.pipeline import QwenVLGenerator
+
+        content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": _png_data_url(QwenVLGenerator._resize(img, self.max_image_size))}}
+            for img in images
+        ]
+        content.append({"type": "text", "text": prompt})
+        resp = self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": content}],
             temperature=0.0,
-            max_tokens=max_new_tokens,
+            max_tokens=self.max_new_tokens,
         )
         return resp.choices[0].message.content or ""
 
-    elif backend == "transformers":
-        # Lazy-load model once.
-        if "model" not in _vlm_cache:
-            import torch
-            # Qwen VL models: try Qwen3 class first, fall back to Qwen2.5.
-            try:
-                from transformers import Qwen3VLForConditionalGeneration as _QwenVL
-            except ImportError:
-                from transformers import Qwen2_5_VLForConditionalGeneration as _QwenVL
-            from transformers import AutoProcessor
 
-            print(f"[vlm] Loading {model} ...")
-            _vlm_cache["model"] = _QwenVL.from_pretrained(
-                model, torch_dtype=torch.bfloat16, device_map="auto",
-            )
-            _vlm_cache["processor"] = AutoProcessor.from_pretrained(model)
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
 
-        m = _vlm_cache["model"]
-        processor = _vlm_cache["processor"]
+def _load_frames(paths: list[str]) -> list:
+    from PIL import Image
 
-        user_content = []
-        for part in parts:
-            if part["type"] == "text":
-                user_content.append({"type": "text", "text": part["text"]})
-            elif part["type"] == "image":
-                p = Path(part["path"])
-                if p.exists():
-                    user_content.append({"type": "image", "image": str(p.resolve())})
-
-        messages = [
-            {"role": "system", "content": [{"type": "text", "text": system}]},
-            {"role": "user", "content": user_content},
-        ]
-
-        from qwen_vl_utils import process_vision_info
-        import torch
-
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        image_inputs, video_inputs = process_vision_info(messages)
-        inputs = processor(
-            text=[text], images=image_inputs, videos=video_inputs,
-            padding=True, return_tensors="pt",
-        ).to(m.device)
-
-        with torch.no_grad():
-            gen = m.generate(**inputs, max_new_tokens=max_new_tokens, temperature=0.0, do_sample=False)
-        trimmed = gen[:, inputs["input_ids"].shape[1]:]
-        return processor.batch_decode(trimmed, skip_special_tokens=True)[0]
-
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
+    images = []
+    for p in paths:
+        try:
+            images.append(Image.open(p).convert("RGB"))
+        except Exception:
+            continue
+    return images
 
 
-def _build_spatial_items(ctx) -> list[dict[str, Any]]:
-    """Same spatial-prior assembly as the internal evaluator."""
-    items = []
-    for it in ctx.items:
-        items.append({
-            "node_id": it.node.node_id,
-            "label": it.node.semantic_label,
-            "color": it.node.attributes.get("color"),
-            "relation": it.egocentric["relation"],
-            "distance_m": it.egocentric["distance_m"],
-            "reachable": it.egocentric["reachable"],
-            "natural_language": it.egocentric["natural_language"],
-            "match_type": it.match_type,
-            "reliability": it.reliability.get("reliability") if it.reliability else None,
-        })
-    return items
+def _summarise(results: list[dict[str, Any]]) -> dict[str, Any]:
+    scored = [r for r in results if r.get("correct") is not None]
+    n_correct = sum(1 for r in scored if r["correct"])
+    groups: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
+    for r in scored:
+        g = groups[r.get("category") or "unknown"]
+        g["total"] += 1
+        g["correct"] += int(bool(r["correct"]))
+    return {
+        "n_scored": len(scored),
+        "n_correct": n_correct,
+        "overall_accuracy": (n_correct / len(scored)) if scored else 0.0,
+        "n_zero_retrieval": sum(1 for r in results if r.get("zero_retrieval")),
+        "n_zero_keyframe": sum(1 for r in results if not r.get("num_keyframes")),
+        "per_category": {
+            name: {"total": s["total"], "correct": s["correct"],
+                   "accuracy": (s["correct"] / s["total"]) if s["total"] else None}
+            for name, s in sorted(groups.items())
+        },
+    }
 
 
-def _select_keyframe_paths(
-    ctx,
-    question: str,
-    options: list[str],
-    timestamp: float,
-    args,
-    video_uid: str | None = None,
-    clip_model=None,
-    clip_processor=None,
-    clip_device: str = "cuda",
-) -> tuple[list[str], int, int]:
-    """CLIP-reranked causal graph keyframes + original-frame fallback.
+def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra: dict[str, Any]) -> dict[str, Any]:
+    summary = _summarise(results)
+    return {
+        "model": args.model,
+        "backend": args.backend,
+        **summary,
+        **extra,
+        "config": {
+            "questions": args.qa_dir or args.questions,
+            "graphs_dir": args.graphs_dir,
+            "frames_root": args.frames_root or None,
+            "max_image_size": args.max_image_size,
+            "max_new_tokens": args.max_new_tokens,
+            "top_k": args.top_k,
+            "reachable_radius_m": args.reachable_radius_m,
+            "enhanced_retrieval": not args.no_enhanced_retrieval,
+            "clean_prior": not args.no_clean_prior,
+            "max_keyframes": args.max_keyframes,
+            "temporal_backbone_ratio": args.temporal_backbone_ratio,
+            "semantic_label_sim": args.semantic_label_sim,
+            "min_keyframes": args.min_keyframes,
+            "strict_causal": not args.no_strict_causal,
+            "soft_scoring": not args.no_soft_scoring,
+            "frame_fallback": not args.no_frame_fallback,
+            "clip_rerank": not args.no_clip_rerank,
+            "clip_model": None if args.no_clip_rerank else args.clip_model,
+            "input_fps": args.input_fps,
+            "language": args.language,
+        },
+        "predictions": results,
+    }
 
-    Mirrors ``directme.eval.eval_ucsbench.run_query``: top-``--top-k`` CLIP
-    rerank over the retrieved keyframes; if fewer than ``--min-keyframes``
-    survive, fill up with CLIP-selected original frames from before the
-    question time. Returns ``(paths, n_graph, n_fallback)``.
-    """
+
+def run(args: argparse.Namespace) -> int:
     from directme.eval.eval_ucsbench import (
-        _frame_index_from_path,
-        _uniform_sample,
-        clip_rerank_paths,
-        collect_keyframe_paths,
-    )
-
-    keyframe_paths = collect_keyframe_paths(ctx, frames_root=args.frames_root)
-    clip_query = question + "\n" + "\n".join(
-        f"{chr(65 + i)}. {opt}" for i, opt in enumerate(options)
-    )
-
-    if clip_model is not None:
-        ranked = clip_rerank_paths(
-            question=clip_query,
-            keyframe_paths=keyframe_paths,
-            clip_model=clip_model,
-            clip_processor=clip_processor,
-            top_k=args.top_k,
-            device=clip_device,
-        )
-    else:
-        ranked = keyframe_paths[: args.max_keyframes]
-    n_graph = len(ranked)
-
-    n_fallback = 0
-    if n_graph < args.min_keyframes and args.frames_root and not args.no_frame_fallback:
-        from directme.datasets.frame_paths import iter_video_frames
-
-        all_frames = iter_video_frames(args.frames_root, str(video_uid)) if video_uid else []
-        fps = max(float(args.input_fps), 1e-6)
-        causal_frames = [
-            p for p in all_frames
-            if (idx := _frame_index_from_path(p)) is not None and idx / fps <= timestamp + 0.5
-        ]
-        already = set(keyframe_paths)
-        causal_frames = [p for p in causal_frames if p not in already]
-        causal_frames = _uniform_sample(causal_frames, 256)
-        if causal_frames:
-            if clip_model is not None:
-                filler = clip_rerank_paths(
-                    question=clip_query,
-                    keyframe_paths=causal_frames,
-                    clip_model=clip_model,
-                    clip_processor=clip_processor,
-                    top_k=max(0, min(args.min_keyframes, args.top_k) - n_graph),
-                    device=clip_device,
-                )
-            else:
-                filler = causal_frames[: max(0, args.min_keyframes - n_graph)]
-            ranked = ranked + filler
-            n_fallback = len(filler)
-
-    return ranked, n_graph, n_fallback
-
-
-def run(args: argparse.Namespace) -> None:
-    from directme.eval.eval_ucsbench import (
-        build_directme_prior_text,
-        build_mc_prompt_with_prior,
+        find_graph_for_uid,
         load_clip,
+        load_graph,
+        parse_option_from_answer,
+        prepare_question_evidence,
     )
-    from directme.geometry.poses import SE3
-    from directme.qa.prompts import MultipleChoicePromptBuilder
-    from directme.retrieval.pose_lookup import pose_from_graph_timeline
-    from directme.retrieval.retriever import GraphRetriever
 
-    # 1. Load data.
-    print(f"[data] Loading graphs from {args.graphs_dir} ...")
-    graphs = _load_graphs(args.graphs_dir)
-    print(f"[data] Loaded {len(graphs)} graphs")
+    # 1. Questions and graphs. Both are checked before anything is put on a GPU.
+    if args.qa_dir and args.questions:
+        raise SystemExit("pass either --qa_dir or --questions, not both")
+    rows = load_questions_native(args.qa_dir) if args.qa_dir else load_questions_jsonl(args.questions)
+    groups = group_by_video(rows)
+    if args.shard:
+        index, count = (int(x) for x in args.shard.split("/"))
+        picked = sorted(groups)[index::count]
+        groups = OrderedDict((vid, groups[vid]) for vid in picked)
+    n_questions = sum(len(v) for v in groups.values())
+    print(f"[data] {n_questions} questions on {len(groups)} videos")
 
-    print(f"[data] Loading questions from {args.questions} ...")
-    questions = _load_questions(args.questions)
-    print(f"[data] {len(questions)} questions")
+    graph_paths = {vid: find_graph_for_uid(args.graphs_dir, vid) for vid in groups}
+    missing = sorted(vid for vid, p in graph_paths.items() if p is None)
+    if missing:
+        shown = ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "")
+        print(f"[error] no scene graph for {len(missing)} of {len(groups)} videos: {shown}", file=sys.stderr)
+        if not args.allow_missing_graphs:
+            raise SystemExit("build the missing graphs (see the README) or pass --allow-missing-graphs "
+                             "to evaluate the rest only")
+    if args.frames_root:
+        absent = sorted(vid for vid in groups if not (Path(args.frames_root) / vid).is_dir())
+        if absent:
+            shown = ", ".join(absent[:20]) + (" ..." if len(absent) > 20 else "")
+            print(f"[warn] no frames directory for {len(absent)} videos under {args.frames_root}: {shown}")
 
-    # Optional CLIP reranker (aligned with the internal eval's 32-frame setup).
+    # 2. What is already done (only with --resume).
+    results: list[dict[str, Any]] = []
+    done: set[tuple] = set()
+    if args.resume and Path(args.out).is_file():
+        previous = json.loads(Path(args.out).read_text(encoding="utf-8")).get("predictions", [])
+        results = list(previous)
+        done = {question_key(r) for r in previous}
+        print(f"[resume] {len(done)} answered questions found in {args.out}")
+
+    # 3. Models.
     clip_model = clip_processor = None
-    clip_device = "cpu"
+    clip_device = "cuda"
     if not args.no_clip_rerank:
         try:
             import torch
+
             clip_device = "cuda" if torch.cuda.is_available() else "cpu"
             clip_model, clip_processor = load_clip(args.clip_model, device=clip_device)
             print(f"[clip] loaded {args.clip_model} on {clip_device}")
         except Exception as exc:
-            print(f"[clip] unavailable ({exc}); falling back to first-N keyframes")
-            clip_model = clip_processor = None
+            # Frame selection is CLIP reranking; without it the VLM sees other
+            # frames and the accuracy is not comparable to the reported runs.
+            raise SystemExit(f"[error] CLIP could not be loaded from {args.clip_model} ({exc}); "
+                             "point --clip-model at a CLIP checkpoint") from exc
+    vlm = VLMBackend(args.backend, args.model, args.base_url, args.api_key,
+                     args.max_new_tokens, args.max_image_size, args.device_map)
+    print("[config] " + json.dumps(build_report(args, [], {})["config"]))
 
-    builder = MultipleChoicePromptBuilder(
-        max_keyframes=args.max_keyframes,
-        frames_root=args.frames_root,
-    )
-
-    # 2. Evaluate.
-    results: list[dict[str, Any]] = []
-    dim_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
-    skipped = 0
-    t0 = time.time()
-
-    for i, q in enumerate(questions):
-        vid = q["video_uid"]
-        if vid not in graphs:
-            skipped += 1
+    # 4. Evaluate, one graph in memory at a time.
+    errors = 0
+    answered = 0
+    t_start = time.time()
+    stop = False
+    for vid, video_rows in groups.items():
+        if graph_paths[vid] is None or stop:
             continue
-
-        graph = graphs[vid]
-        timestamp = float(q.get("query_timestamp", q.get("timestamp", 0.0)))
-
-        # Resolve pose (causal: newest pose at/before the question time).
-        try:
-            pose = pose_from_graph_timeline(graph, timestamp=timestamp)
-        except Exception:
-            pose = SE3.identity()
-
-        # Retrieve subgraph causally, with the same soft scoring as the
-        # internal evaluator (label/color mismatches down-weight, never
-        # hard-zero; reliability re-ranks).
-        retriever = GraphRetriever(
-            graph,
-            reachable_radius_m=args.reachable_radius_m,
-            strict_causal=not args.no_strict_causal,
-            soft_scoring=not args.no_soft_scoring,
-        )
-        context = retriever.retrieve(
-            q["question"], pose, language=args.language,
-            top_k=args.top_k,
-            as_of_timestamp=None if args.no_strict_causal else timestamp,
-        )
-
-        # Strip option letter prefixes if present (e.g. "A. On your left" → "On your left").
-        options_raw = q.get("options", [])
-        if not options_raw:
-            skipped += 1
+        todo = [r for r in video_rows if question_key(r) not in done]
+        if not todo:
             continue
-        options = [re.sub(r"^[A-E][.)]\s*", "", str(opt)) for opt in options_raw]
+        graph = load_graph(graph_paths[vid], None)
+        image_feat_cache: dict = {}
+        label_feat_cache: dict = {}
+        for r in todo:
+            answered += 1
+            try:
+                evidence = prepare_question_evidence(
+                    graph,
+                    {"question": r["question"], "options": r["options"],
+                     "question_timestamps": r["timestamp"], "video_uid": vid},
+                    language=args.language,
+                    top_k=args.top_k,
+                    reachable_radius_m=args.reachable_radius_m,
+                    frames_root=None if args.no_frame_fallback else (args.frames_root or None),
+                    input_fps=args.input_fps,
+                    min_keyframes=args.min_keyframes,
+                    strict_causal=not args.no_strict_causal,
+                    soft_scoring=not args.no_soft_scoring,
+                    enhanced_retrieval=not args.no_enhanced_retrieval,
+                    temporal_backbone_ratio=args.temporal_backbone_ratio,
+                    semantic_label_sim=args.semantic_label_sim,
+                    clean_prior=not args.no_clean_prior,
+                    max_keyframes=args.max_keyframes,
+                    clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+                    image_feat_cache=image_feat_cache, label_feat_cache=label_feat_cache,
+                )
+                images = _load_frames(evidence["frame_paths"])
+                raw_answer = vlm.answer(evidence["prompt"], images)
+            except Exception as exc:
+                errors += 1
+                print(f"[error] {vid} qid={r.get('qid')} {r['question']!r}: {exc}", file=sys.stderr)
+                traceback.print_exc()
+                continue
 
-        # Keyframes: CLIP-reranked causal graph keyframes + frame fallback.
-        keyframe_paths, n_graph_kf, n_fallback_kf = _select_keyframe_paths(
-            context, q["question"], options, timestamp, args,
-            video_uid=vid,
-            clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
-        )
+            predicted = parse_option_from_answer(raw_answer)
+            gt = r.get("answer_label") or ""
+            correct = (predicted == gt) if gt else None
+            results.append({
+                "video_uid": vid,
+                "qid": r.get("qid"),
+                "query_timestamp": r["timestamp"],
+                "question": r["question"],
+                "category": r.get("category"),
+                "subcategory": r.get("subcategory"),
+                "answer_label": gt,
+                "predicted_label": predicted,
+                "raw_answer": raw_answer,
+                "correct": correct,
+                "num_keyframes": len(images),
+                "num_graph_keyframes": evidence["num_graph_keyframes"],
+                "num_fallback_keyframes": evidence["num_fallback_keyframes"],
+                "matched_count": evidence["matched_count"],
+                "reachable_count": evidence["reachable_count"],
+                "zero_retrieval": evidence["zero_retrieval"],
+            })
+            if args.limit and answered >= args.limit:
+                stop = True
+            if answered % args.save_every == 0 or stop:
+                _save(args, results, {"n_questions": n_questions, "complete": False})
+            if stop:
+                break
+            if args.quiet:
+                continue
+            summary = _summarise(results)
+            print(f"  [{answered}] {vid} qid={r.get('qid')} pred={predicted or '-'} gt={gt or '-'} "
+                  f"correct={correct} running-acc={summary['overall_accuracy'] * 100:.2f}% "
+                  f"frames={len(images)} ({time.time() - t_start:.0f}s)")
+        if stop:
+            break
 
-        # Same prior text + MC prompt as the internal evaluator.
-        spatial_items = _build_spatial_items(context)
-        prior_text = build_directme_prior_text(spatial_items, max_items=32)
-        prompt = build_mc_prompt_with_prior(
-            question=q["question"],
-            options={chr(65 + j): opt for j, opt in enumerate(options)},
-            prior_text=prior_text,
-            timestamp_s=timestamp,
-        )
+    # 5. Report. Complete when every question that has a graph was answered.
+    n_with_graph = sum(len(v) for k, v in groups.items() if graph_paths[k] is not None)
+    complete = len(results) >= n_with_graph and errors == 0 and not missing
+    _save(args, results, {"n_questions": n_questions, "complete": complete})
+    summary = _summarise(results)
+    print(f"\n{'=' * 60}\nDirectMe + {args.model} on UCS-Bench\n{'=' * 60}")
+    print(f"Questions:        {n_questions}")
+    print(f"Answered:         {len(results)}")
+    print(f"Errors:           {errors}")
+    print(f"Correct:          {summary['n_correct']}")
+    print(f"Overall accuracy: {summary['overall_accuracy'] * 100:.2f}%")
+    print(f"Zero-retrieval:   {summary['n_zero_retrieval']} "
+          f"({summary['n_zero_retrieval'] / max(len(results), 1) * 100:.1f}%)")
+    print(f"Zero-keyframe:    {summary['n_zero_keyframe']} "
+          f"({summary['n_zero_keyframe'] / max(len(results), 1) * 100:.1f}%)")
+    print(f"Time:             {time.time() - t_start:.0f}s")
+    print("\nPer-category accuracy:")
+    for name, s in summary["per_category"].items():
+        print(f"  {name:<60} {s['correct']:>5}/{s['total']:<5} = {s['accuracy'] * 100:.2f}%")
+    if errors or missing:
+        print("\n[warn] the run is incomplete: "
+              + (f"{errors} question(s) raised an error; " if errors else "")
+              + (f"{len(missing)} video(s) without a scene graph" if missing else ""),
+              file=sys.stderr)
+        return 1
+    return 0
 
-        parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for p in keyframe_paths:
-            parts.append({"type": "image", "path": p})
 
-        # Call VLM.
-        try:
-            raw_answer = _get_vlm_answer(
-                "", parts, args.backend, args.model,
-                args.base_url, args.api_key,
-                max_new_tokens=args.max_new_tokens,
-            )
-        except Exception as exc:
-            print(f"  [WARN] VLM error on q{i}: {exc}")
-            raw_answer = ""
-
-        parsed = builder.parse_answer(raw_answer)
-        gt_idx = q.get("answer_idx", q.get("correct_idx"))
-
-        if gt_idx is not None and parsed is not None:
-            gt_letter = "ABCDE"[int(gt_idx)]
-            correct = parsed == gt_letter
-        else:
-            correct = None
-
-        dim = q.get("dimension", "unknown")
-        dim_stats[dim]["total"] += 1
-        if correct:
-            dim_stats[dim]["correct"] += 1
-
-        results.append({
-            "video_uid": vid,
-            "query_timestamp": timestamp,
-            "question": q["question"],
-            "dimension": dim,
-            "gt_idx": gt_idx,
-            "predicted_letter": parsed,
-            "raw_answer": raw_answer,
-            "correct": correct,
-            "num_keyframes": len(keyframe_paths),
-            "num_graph_keyframes": n_graph_kf,
-            "num_fallback_keyframes": n_fallback_kf,
-            "zero_retrieval": context.count == 0,
-        })
-
-        if (i + 1) % 50 == 0:
-            elapsed = time.time() - t0
-            print(f"  [{i+1}/{len(questions)}] elapsed={elapsed:.0f}s "
-                  f"skipped={skipped}")
-
-    # 3. Report.
-    elapsed = time.time() - t0
-    scored = [r for r in results if r["correct"] is not None]
-    n_correct = sum(1 for r in scored if r["correct"])
-    accuracy = n_correct / len(scored) if scored else 0.0
-    zero_retrieval = sum(1 for r in results if r.get("zero_retrieval"))
-    zero_frames = sum(1 for r in results if r.get("num_keyframes", 0) == 0)
-
-    print(f"\n{'='*60}")
-    print(f"DirectMe + {args.model} on UCS-Bench")
-    print(f"{'='*60}")
-    print(f"Total questions:  {len(questions)}")
-    print(f"Evaluated:        {len(scored)}")
-    print(f"Skipped:          {skipped}")
-    print(f"Correct:          {n_correct}")
-    print(f"Overall accuracy: {accuracy * 100:.1f}%")
-    print(f"Zero-retrieval:   {zero_retrieval} ({zero_retrieval / max(len(results), 1) * 100:.1f}%)")
-    print(f"Zero-keyframe:    {zero_frames} ({zero_frames / max(len(results), 1) * 100:.1f}%)")
-    print(f"Time:             {elapsed:.1f}s")
-    print()
-    print("Per-dimension breakdown:")
-    for dim in sorted(dim_stats):
-        s = dim_stats[dim]
-        acc = s["correct"] / s["total"] * 100 if s["total"] > 0 else 0
-        print(f"  {dim:<30} {s['correct']:>4}/{s['total']:<4} = {acc:.1f}%")
-
-    # 4. Save results.
-    if args.out:
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        report = {
-            "model": args.model,
-            "backend": args.backend,
-            "overall_accuracy": accuracy,
-            "n_total": len(questions),
-            "n_scored": len(scored),
-            "n_correct": n_correct,
-            "n_skipped": skipped,
-            "n_zero_retrieval": zero_retrieval,
-            "n_zero_keyframe": zero_frames,
-            "elapsed_seconds": elapsed,
-            "config": {
-                "top_k": args.top_k,
-                "reachable_radius_m": args.reachable_radius_m,
-                "strict_causal": not args.no_strict_causal,
-                "soft_scoring": not args.no_soft_scoring,
-                "clip_rerank": not args.no_clip_rerank,
-                "frame_fallback": not args.no_frame_fallback,
-                "frames_root": args.frames_root,
-            },
-            "per_dimension": {
-                dim: {
-                    "total": s["total"],
-                    "correct": s["correct"],
-                    "accuracy": s["correct"] / s["total"] if s["total"] > 0 else None,
-                }
-                for dim, s in dim_stats.items()
-            },
-            "predictions": results,
-        }
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\nResults saved to {out}")
+def _save(args: argparse.Namespace, results: list[dict[str, Any]], extra: dict[str, Any]) -> None:
+    if not args.out:
+        return
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(build_report(args, results, extra), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="UCS-Bench evaluation with DirectMe + VLM",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--questions", required=True, help="UCS-Bench JSONL path")
-    p.add_argument("--graphs-dir", required=True,
-                   help="directory containing per-video scene_graph.json files")
-    p.add_argument("--frames-root", default="",
-                   help="root of extracted frames (<root>/<uid>/frame_XXXXXX.png); "
-                        "used to re-locate keyframe paths and for the frame fallback")
-    p.add_argument("--out", default="results/ucsbench_eval.json",
-                   help="output JSON report path")
-    p.add_argument("--language", default="en", choices=["zh", "en"])
-    p.add_argument("--reachable-radius-m", type=float, default=10.0,
-                   help="reachability radius in metres (aligned with the internal eval)")
-    p.add_argument("--top-k", type=int, default=32,
-                   help="number of retrieved nodes / CLIP-selected keyframes")
-    p.add_argument("--max-keyframes", type=int, default=32,
-                   help="keyframes sent to the VLM when CLIP rerank is disabled")
-    p.add_argument("--min-keyframes", type=int, default=8,
-                   help="fill up with original frames when fewer graph keyframes survive")
-    p.add_argument("--input-fps", type=float, default=1.0,
-                   help="fps of the extracted frames (for causal frame selection)")
 
-    # Retrieval behaviour switches (defaults match the internal evaluator).
-    p.add_argument("--no-strict-causal", action="store_true",
-                   help="disable question-time causal filtering")
-    p.add_argument("--no-soft-scoring", action="store_true",
-                   help="legacy hard label/color gates (can yield zero retrieval)")
-    p.add_argument("--no-frame-fallback", action="store_true",
-                   help="disable the original-frame fallback")
+    inp = p.add_argument_group("inputs")
+    inp.add_argument("--qa_dir", default=None,
+                     help="UCS-Bench annotation directory (MC_QAs_v20), as used by the internal evaluator")
+    inp.add_argument("--questions", default=None, help="UCS-Bench questions as JSONL")
+    inp.add_argument("--graphs-dir", required=True,
+                     help="scene graphs, one per video: <dir>/<video_uid>/scene_graph.json or <dir>/<video_uid>.json")
+    inp.add_argument("--frames-root", default="",
+                     help="root of the extracted 1-fps frames (<root>/<uid>/frame_XXXXXX.png); "
+                          "used to re-locate keyframe paths and to select frames")
+    inp.add_argument("--input-fps", type=float, default=1.0, help="fps of the extracted frames")
+    inp.add_argument("--language", default="en", choices=["en", "zh"])
+    inp.add_argument("--out", default="results/ucsbench_eval.json", help="output JSON report")
+    inp.add_argument("--allow-missing-graphs", action="store_true",
+                     help="evaluate the videos that have a scene graph instead of stopping")
 
-    # CLIP rerank (optional; aligned with the internal 32-frame setup).
-    p.add_argument("--clip-model", default="ckpts/clip-vit-base-patch32",
-                   help="local CLIP checkpoint for keyframe reranking")
-    p.add_argument("--no-clip-rerank", action="store_true",
-                   help="disable CLIP reranking (use first-N keyframes instead)")
+    ev = p.add_argument_group("evaluation")
+    ev.add_argument("--shard", default="", metavar="I/N",
+                    help="evaluate videos I, I+N, ... of the sorted video list (one shard per GPU)")
+    ev.add_argument("--resume", action="store_true",
+                    help="skip the questions already answered in --out and append to them")
+    ev.add_argument("--limit", type=int, default=0, help="stop after this many questions (smoke test)")
+    ev.add_argument("--save-every", type=int, default=25, help="rewrite --out after this many questions")
+    ev.add_argument("--quiet", action="store_true", help="no per-question progress line")
 
-    # VLM.
-    p.add_argument("--backend", required=True, choices=["openai", "transformers"],
-                   help="VLM backend")
-    p.add_argument("--model", default="qwen3-vl-8b-instruct")
-    p.add_argument("--base-url", default=None)
-    p.add_argument("--api-key", default=None)
-    p.add_argument("--max-new-tokens", type=int, default=32)
+    rt = p.add_argument_group("retrieval and frames (defaults: the reported configuration)")
+    rt.add_argument("--top-k", type=int, default=32, help="number of retrieved graph nodes")
+    rt.add_argument("--reachable-radius-m", type=float, default=10.0, help="reachability radius in metres")
+    rt.add_argument("--no-enhanced-retrieval", action="store_true",
+                    help="v0.6 retrieval: no vocabulary/option matching and no CLIP label fallback")
+    rt.add_argument("--no-clean-prior", action="store_true",
+                    help="v0.7 prior text and prior-first prompt instead of the visual-first one")
+    rt.add_argument("--max-keyframes", type=int, default=128,
+                    help="frames shown to the VLM per question (32 under --no-enhanced-retrieval)")
+    rt.add_argument("--temporal-backbone-ratio", type=float, default=0.65,
+                    help="fraction of --max-keyframes reserved for the uniform temporal backbone")
+    rt.add_argument("--semantic-label-sim", type=float, default=0.85,
+                    help="minimum CLIP text-to-label cosine similarity for the semantic label fallback "
+                         "(<= 0 disables it)")
+    rt.add_argument("--min-keyframes", type=int, default=8,
+                    help="v0.6 only: fill up with original frames when fewer graph keyframes survive")
+    rt.add_argument("--no-strict-causal", action="store_true",
+                    help="legacy mode: only node existence is filtered by the question timestamp")
+    rt.add_argument("--no-soft-scoring", action="store_true",
+                    help="legacy mode: label/color mismatches hard-zero a node's score")
+    rt.add_argument("--no-frame-fallback", action="store_true",
+                    help="disable the original-frame fallback (v0.6) and frame filling (v0.7)")
+    rt.add_argument("--clip-model", default="ckpts/clip-vit-base-patch32",
+                    help="local CLIP checkpoint for keyframe reranking")
+    rt.add_argument("--no-clip-rerank", action="store_true",
+                    help="do not use CLIP (not comparable to the reported runs)")
+
+    vlm = p.add_argument_group("VLM")
+    vlm.add_argument("--backend", required=True, choices=["openai", "transformers"], help="VLM backend")
+    vlm.add_argument("--model", default="qwen3-vl-8b-instruct",
+                     help="model served at --base-url, or a local Qwen3-VL checkpoint with --backend transformers")
+    vlm.add_argument("--base-url", default=None)
+    vlm.add_argument("--api-key", default=None)
+    vlm.add_argument("--device-map", default="cuda", help="device_map for --backend transformers")
+    vlm.add_argument("--max-new-tokens", type=int, default=32)
+    vlm.add_argument("--max-image-size", type=int, default=512,
+                     help="frames are resized so that the longest side is at most this many pixels")
 
     return p
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    run(args)
+    sys.exit(run(args))
 
 
 if __name__ == "__main__":

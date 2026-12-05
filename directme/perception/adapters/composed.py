@@ -7,12 +7,19 @@ cheap when the adapters are not actually instantiated.
 
 from __future__ import annotations
 
+import os
+import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from directme.geometry.poses import SE3
+from directme.geometry.unprojection import resize_image_to_depth
 from directme.perception.adapters.depth_anything3 import DepthAnything3Adapter
 from directme.perception.adapters.open_vocab_tracking import (
     Detection,
@@ -45,6 +52,181 @@ def _load_image_rgb(path: str) -> np.ndarray:
     if bgr is None:
         raise FileNotFoundError(f"Could not read image: {path}")
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _resolve_image_to_depth(
+    depth_out: Any,
+    depth: Any,
+    image_hw: tuple[int, int],
+    depth_backend: str,
+) -> np.ndarray | None:
+    """Pixel mapping between the detector image and the depth grid.
+
+    Adapters that run depth on a down-scaled frame provide it; DA3 resizes the
+    whole image, so its mapping can also be derived from the shapes. A
+    mismatch we cannot account for is an error, never silently wrong geometry.
+    """
+    mapping = getattr(depth_out, "image_to_depth", None)
+    if mapping is not None:
+        return mapping
+    if depth is None or tuple(int(v) for v in depth.shape[:2]) == image_hw:
+        return None
+    if depth_backend == "da3":
+        return resize_image_to_depth((image_hw[1], image_hw[0]), (int(depth.shape[1]), int(depth.shape[0])))
+    raise ValueError(
+        f"{depth_backend} depth map {tuple(depth.shape[:2])} does not match the image "
+        f"{image_hw} and the adapter provided no image_to_depth mapping"
+    )
+
+
+def _release_cuda_cache(*, full: bool = False) -> None:
+    """Hand cached CUDA memory back so GPU co-tenants can use it.
+
+    ``full`` also runs a garbage collector pass first — worth it right after a
+    depth forward (detaches prediction objects caught in reference cycles),
+    far too slow to do per frame on large graphs.
+    """
+    try:
+        import torch
+
+        if full:
+            import gc
+
+            gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _report_depth_memory(chunk_id: int, n_frames: int) -> None:
+    """Log the depth/pose forward's GPU footprint (one line per chunk)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            print(
+                f"[depth] chunk {chunk_id}: {n_frames} frames, peak "
+                f"{torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GB allocated, GPU free {_gpu_free_gb():.1f} GB "
+                f"[{time.strftime('%H:%M:%S')}]", flush=True,
+            )
+    except Exception:
+        pass
+
+
+def _gpu_free_gb() -> float:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.mem_get_info()[0] / 2 ** 30
+    except Exception:
+        pass
+    return float("nan")
+
+
+def _report_frame_phase(chunk_id: int, n_frames: int, seconds: float) -> None:
+    """One line per chunk: how long the per-frame phase took and what is still held."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            print(
+                f"[frames] chunk {chunk_id}: {n_frames} frames in {seconds:.0f}s "
+                f"({seconds / max(n_frames, 1):.2f} s/frame), now allocated "
+                f"{torch.cuda.memory_allocated() / 2 ** 30:.1f} GB, GPU free {_gpu_free_gb():.1f} GB "
+                f"[{time.strftime('%H:%M:%S')}]", flush=True,
+            )
+    except Exception:
+        pass
+
+
+@lru_cache(maxsize=None)
+def _gpu_lock_key() -> str:
+    """Identity of the GPU this process runs on, as far as the lock is concerned.
+
+    ``ultralytics.select_device`` rewrites ``os.environ["CUDA_VISIBLE_DEVICES"]``
+    when a YOLO model is built ("cuda" becomes "0") — after CUDA itself has
+    already picked the device, so the process stays on its GPU but the live
+    variable now lies. An explicit ``DIRECTME_GPU_LOCK_KEY`` wins; otherwise the
+    environment the process was *started* with is read back from
+    ``/proc/self/environ``, which cannot be rewritten.
+    """
+    explicit = os.environ.get("DIRECTME_GPU_LOCK_KEY")
+    if explicit:
+        return explicit.replace(",", "_")
+    try:
+        with open("/proc/self/environ", "rb") as fh:
+            for item in fh.read().split(b"\0"):
+                if item.startswith(b"CUDA_VISIBLE_DEVICES="):
+                    return item.split(b"=", 1)[1].decode().replace(",", "_") or "default"
+    except OSError:
+        pass
+    return (os.environ.get("CUDA_VISIBLE_DEVICES") or "default").replace(",", "_")
+
+
+def _gpu_sync_paths() -> tuple[Path, Path]:
+    """``(lock, busy)`` files through which the lanes sharing a GPU coordinate."""
+    base = Path(tempfile.gettempdir()) / f"directme_depth_infer_{_gpu_lock_key()}"
+    return base.with_suffix(".lock"), base.with_suffix(".busy")
+
+
+@contextmanager
+def _gpu_depth_lock():
+    """Give the depth/pose inference exclusive use of the GPU it runs on.
+
+    DA3's joint multi-view forward over a 300-frame chunk peaks around 40 GB,
+    whereas the per-frame detection phase that follows needs only a few GB, so
+    several build processes can share an 80 GB GPU. Two mechanisms keep them
+    from slowing each other down: an advisory ``flock`` (released automatically
+    when a process dies) so that at most one forward runs per GPU, and a
+    ``.busy`` flag that makes the other lanes pause their per-frame GPU work
+    (:func:`_wait_while_depth_forward_runs`) — a forward time-sliced against
+    three streams of small kernels takes several times longer and then holds
+    everybody up at the lock. Scheduling only; outputs are unaffected.
+    """
+    lock_path, busy_path = _gpu_sync_paths()
+    try:
+        import fcntl
+    except ImportError:  # non-POSIX: no locking; do not oversubscribe such a GPU
+        yield
+        return
+    with open(lock_path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        busy_path.touch()
+        try:
+            yield
+        finally:
+            busy_path.unlink(missing_ok=True)  # before the unlock: flag => lock held
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _wait_while_depth_forward_runs(poll_s: float = 0.25) -> None:
+    """Pause per-frame GPU work while a depth forward runs on this GPU.
+
+    A ``.busy`` flag without a held lock is the debris of a crashed forward and
+    is removed, so a dead process can never stall the other lanes for good.
+    """
+    lock_path, busy_path = _gpu_sync_paths()
+    if not busy_path.exists():
+        return
+    try:
+        import fcntl
+    except ImportError:
+        return
+    while busy_path.exists():
+        with open(lock_path, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                running = True  # the lock is held: a forward really is running
+            else:
+                running = False
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        if not running:
+            busy_path.unlink(missing_ok=True)
+            return
+        time.sleep(poll_s)
 
 
 @dataclass
@@ -124,6 +306,7 @@ class ComposedRealBackend(PerceptionBackend):
             metadata = {
                 "pose_confidence": da3.pose_confidence,
                 "low_confidence": da3.pose_confidence < self.min_pose_confidence,
+                "image_size": [int(image.shape[1]), int(image.shape[0])],
             }
             fp = FramePerception(
                 frame=VideoFrame(
@@ -138,6 +321,7 @@ class ComposedRealBackend(PerceptionBackend):
                 depth=da3.depth,
                 objects=objects,
                 scene_tag=scene_tag,
+                image_to_depth=_resolve_image_to_depth(da3, da3.depth, image.shape[:2], "da3"),
             )
             outputs.append(fp)
 
@@ -159,6 +343,50 @@ class UnifiedPerceptionBackend(PerceptionBackend):
     enable_scene_tag: bool = True
     scene_classifier: SceneClassifier = field(default_factory=RuleBasedSceneClassifier)
 
+    def _infer_depth(self, frames: list[VideoFrame], image_paths: list[str], chunk_id: int) -> list[Any]:
+        """Depth/pose inference under the GPU lock, retried a few times on OOM.
+
+        A lane sharing the GPU may still be releasing its own forward's memory
+        when we take the lock; waiting a little beats aborting the video. Every
+        attempt takes and releases the lock on its own so the waits do not stall
+        the other lanes, and the caught exception is not kept alive — its
+        traceback would pin the failed forward's tensors in GPU memory.
+        """
+        import torch
+
+        for attempt in range(6):
+            with _gpu_depth_lock():
+                try:
+                    depth_outputs = self._call_depth_infer(frames, image_paths, chunk_id)
+                except torch.OutOfMemoryError:
+                    _release_cuda_cache(full=True)
+                    if attempt == 5:
+                        raise
+                    problem = "out of memory during the depth forward"
+                else:
+                    _report_depth_memory(chunk_id, len(frames))
+                    _release_cuda_cache(full=True)
+                    return depth_outputs
+            wait_s = 30 * (attempt + 1)
+            print(f"[depth] chunk {chunk_id}: {problem}; retry {attempt + 1}/5 in {wait_s}s", flush=True)
+            time.sleep(wait_s)
+        raise RuntimeError("unreachable")
+
+    def _call_depth_infer(self, frames: list[VideoFrame], image_paths: list[str], chunk_id: int) -> list[Any]:
+        if self.depth_backend == "da3":
+            return self.depth.infer(image_paths)
+        if self.depth_backend == "scal3r":
+            if hasattr(self.depth, "infer_frames"):
+                return self.depth.infer_frames(frames, chunk_id=chunk_id)
+            if hasattr(self.depth, "infer"):
+                return self.depth.infer(frames)
+            if hasattr(self.depth, "process_chunk"):
+                return self.depth.process_chunk(frames, chunk_id=chunk_id).frames
+            raise TypeError(
+                "SCAL3R depth adapter must provide infer_frames(), infer(), or process_chunk()"
+            )
+        raise ValueError(f"Unknown depth_backend={self.depth_backend}; use da3 or scal3r")
+
     def process_chunk(self, frames: list[VideoFrame], chunk_id: int) -> ChunkPerception:
         if not frames:
             return ChunkPerception(chunk_id=chunk_id, frames=[])
@@ -167,28 +395,16 @@ class UnifiedPerceptionBackend(PerceptionBackend):
         if len(image_paths) != len(frames):
             raise ValueError("UnifiedPerceptionBackend requires every VideoFrame to have image_path set")
 
-        if self.depth_backend == "da3":
-            depth_outputs = self.depth.infer(image_paths)
-        elif self.depth_backend == "scal3r":
-            if hasattr(self.depth, "infer_frames"):
-                depth_outputs = self.depth.infer_frames(frames, chunk_id=chunk_id)
-            elif hasattr(self.depth, "infer"):
-                depth_outputs = self.depth.infer(frames)
-            elif hasattr(self.depth, "process_chunk"):
-                depth_chunk = self.depth.process_chunk(frames, chunk_id=chunk_id)
-                depth_outputs = depth_chunk.frames
-            else:
-                raise TypeError(
-                    "SCAL3R depth adapter must provide infer_frames(), infer(), or process_chunk()"
-                )
-
-        else:
-            raise ValueError(f"Unknown depth_backend={self.depth_backend}; use da3 or scal3r")
+        depth_outputs = self._infer_depth(frames, image_paths, chunk_id)
+        t_frames = time.time()
 
         outputs: list[FramePerception] = []
 
-        for frame, depth_out in zip(frames, depth_outputs):
+        for frame_idx, (frame, depth_out) in enumerate(zip(frames, depth_outputs)):
+            _wait_while_depth_forward_runs()  # let a co-tenant's depth forward have the GPU
             image = _load_image_rgb(frame.image_path)  # type: ignore[arg-type]
+            if frame_idx % 8 == 7:
+                _release_cuda_cache()  # keep the per-frame phase's footprint small for GPU co-tenants
             detections = self.tracker.step(frame_index=frame.index, image=image)
 
             objects: list[ObjectObservation] = []
@@ -249,6 +465,7 @@ class UnifiedPerceptionBackend(PerceptionBackend):
                 "depth_backend": self.depth_backend,
                 "pose_confidence": pose_conf,
                 "low_confidence": pose_conf < self.min_pose_confidence,
+                "image_size": [int(image.shape[1]), int(image.shape[0])],
             }
 
             outputs.append(
@@ -265,9 +482,11 @@ class UnifiedPerceptionBackend(PerceptionBackend):
                     depth=depth,
                     objects=objects,
                     scene_tag=scene_tag,
+                    image_to_depth=_resolve_image_to_depth(depth_out, depth, image.shape[:2], self.depth_backend),
                 )
             )
 
+        _report_frame_phase(chunk_id, len(outputs), time.time() - t_frames)
         return ChunkPerception(chunk_id=chunk_id, frames=outputs)
 
 

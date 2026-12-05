@@ -42,12 +42,24 @@ def main() -> None:
     parser.add_argument("--max_perception_frames", type=int, default=0)
     parser.add_argument("--use_sam2", action="store_true", default=True)
     parser.add_argument("--disable_scene_tag", action="store_true")
+    parser.add_argument(
+        "--oom_policy", choices=["halve", "abort"], default="halve",
+        help="halve: retry an OOM'd video with half the chunk size (default); "
+             "abort: skip it, record it in --oom_failed_file and keep the chunk size",
+    )
+    parser.add_argument("--oom_failed_file", default="", help="uid list to append OOM-aborted videos to")
+    parser.add_argument(
+        "--done_marker", default="",
+        help="file name written into <uid>/directme_mapping_run/ once all chunks of a video are built. "
+             "scene_graph.json is saved after every chunk, so with a marker a graph left behind by an "
+             "interrupted run is rebuilt instead of being skipped as finished",
+    )
     args = parser.parse_args()
 
     # NOTE: deliberately do NOT import directme.eval.eval_ucsbench here — its
-    # module body hard-codes os.environ["CUDA_VISIBLE_DEVICES"] = "2", which
-    # would silently relocate this build onto whatever that script considers
-    # "its" GPU. strip_mcq_uid is copied below instead.
+    # module body sets os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0"), which
+    # would silently move this build onto GPU 0 when nothing is pinned.
+    # strip_mcq_uid is copied below instead.
     import re as _re
 
     def strip_mcq_uid(video_uid: str) -> str:
@@ -132,7 +144,8 @@ def main() -> None:
     for i, uid in enumerate(missing):
         work_dir = Path(args.graph_root) / uid
         graph_json = work_dir / "directme_mapping_run" / "scene_graph.json"
-        if graph_json.exists():
+        done_file = graph_json.parent / args.done_marker if args.done_marker else None
+        if graph_json.exists() and (done_file is None or done_file.exists()):
             print(f"[build] ({i+1}/{len(missing)}) {uid}: exists, skip", flush=True)
             continue
         image_paths = _list_images(
@@ -146,9 +159,12 @@ def main() -> None:
         print(f"[build] ({i+1}/{len(missing)}) {uid}: {len(frames)} frames", flush=True)
         tv = time.time()
 
-        # One OOM'd video must not kill the whole run: retry once with half
-        # the chunk size (halves DA3 joint-inference memory), else move on.
+        # One OOM'd video must not kill the whole run: by default retry once
+        # with half the chunk size (halves DA3 joint-inference memory), else
+        # move on. With --oom_policy abort the chunk size is kept and the video
+        # is recorded for a later single-process rebuild instead.
         chunk = max(1, int(args.perception_chunk_size))
+        oom_aborted = False
         for attempt in range(2):
             try:
                 # Fresh engine + tracker per video: track ids must not leak
@@ -173,22 +189,35 @@ def main() -> None:
             except torch.OutOfMemoryError as exc:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                print(f"[build] {uid}: OOM at chunk={chunk} ({exc}); retrying with chunk={chunk//2}", flush=True)
-                chunk = max(1, chunk // 2)
-                if attempt == 1:
-                    print(f"[build] {uid}: FAILED even at chunk={chunk}; skipping", flush=True)
+                print(f"[build] {uid}: OOM at chunk={chunk} ({exc}); ", end="", flush=True)
+                if args.oom_policy == "abort":
                     import shutil
                     shutil.rmtree(graph_json.parent, ignore_errors=True)
+                    if args.oom_failed_file:
+                        with open(args.oom_failed_file, "a") as fh:
+                            fh.write(uid + "\n")
+                    oom_aborted = True
+                    print("aborted (recorded for a single-process rebuild)", flush=True)
+                    break
+                chunk = max(1, chunk // 2)
+                if attempt == 1:
+                    import shutil
+                    shutil.rmtree(graph_json.parent, ignore_errors=True)
+                    oom_aborted = True
+                    print(f"[build] {uid}: FAILED even at chunk={chunk}; skipping", flush=True)
                     continue
+                print(f"retrying with chunk={chunk}", flush=True)
 
         frames_done += len(frames)
         rate = frames_done / max(time.time() - t0, 1e-6)
         eta_h = (total_frames - frames_done) / max(rate, 1e-6) / 3600
         print(
             f"[build] {uid} done in {time.time()-tv:.0f}s  "
-            f"(graph exists: {graph_json.exists()}, chunk={chunk})  "
+            f"(graph exists: {graph_json.exists()}, chunk={chunk}{', OOM-ABORTED' if oom_aborted else ''})  "
             f"overall {rate:.2f} f/s  ETA {eta_h:.1f} h", flush=True,
         )
+        if done_file is not None and graph_json.exists() and not oom_aborted:
+            done_file.write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S')} chunk={chunk} frames={len(frames)}\n")
 
     print(f"[build] ALL DONE: {len(missing)} videos, {frames_done} frames, {time.time()-t0:.0f}s", flush=True)
 

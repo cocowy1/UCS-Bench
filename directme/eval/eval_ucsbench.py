@@ -68,10 +68,15 @@ def build_graph_from_perception_for_uid(args, video_uid: str):
 
     work_dir = Path(args.perception_work_root) / video_uid
     mapping_run_dir = work_dir / "directme_mapping_run"
-    scene_graph_json = mapping_run_dir / "scene_graph.json"
+    # Built graphs sit in directme_mapping_run/; the released UCS-Bench graphs
+    # are packaged one level up (<uid>/scene_graph.json). Both are accepted,
+    # otherwise a released layout would silently trigger a rebuild from frames.
+    if not args.rebuild_perception_graph:
+        for scene_graph_json in (mapping_run_dir / "scene_graph.json", work_dir / "scene_graph.json"):
+            if scene_graph_json.exists():
+                return load_graph(str(scene_graph_json), None), str(scene_graph_json)
 
-    if scene_graph_json.exists() and not args.rebuild_perception_graph:
-        return load_graph(str(scene_graph_json), None), str(scene_graph_json)
+    scene_graph_json = mapping_run_dir / "scene_graph.json"
 
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -173,11 +178,18 @@ def load_clip(model_name, device="cuda"):
     )
     return clip_model, clip_processor
 
-def collect_keyframe_paths(ctx, frames_root: str | None = None) -> list[str]:
+def collect_keyframe_paths(
+    ctx,
+    frames_root: str | None = None,
+    *,
+    positive_only: bool = False,
+) -> list[str]:
     from directme.datasets.frame_paths import resolve_frame_path
 
     paths = []
     for it in ctx.items:
+        if positive_only and getattr(it, "match_type", "matched") == "fallback":
+            continue
         # Prefer the item's causal keyframe list (strict-causal retrieval);
         # fall back to the node's persisted diversity-selected keyframes.
         kf_sources = list(getattr(it, "keyframes", []) or []) or list(getattr(it.node, "keyframes", []) or [])
@@ -203,6 +215,122 @@ def collect_keyframe_paths(ctx, frames_root: str | None = None) -> list[str]:
     return out
 
 
+def _clip_encode_text(texts: list[str], clip_model, clip_processor, device: str) -> torch.Tensor:
+    text_inputs = clip_processor(
+        text=texts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+    ).to(device)
+    feats = clip_model.get_text_features(**text_inputs)
+    if not torch.is_tensor(feats):
+        feats = feats.pooler_output
+    return feats / (feats.norm(dim=-1, keepdim=True) + 1e-6)
+
+
+@torch.no_grad()
+def clip_match_graph_labels(
+    query: str,
+    unique_labels: list[str],
+    clip_model,
+    clip_processor,
+    device: str = "cuda",
+    top_k: int = 3,
+    min_sim: float = 0.80,
+    label_feat_cache: dict[str, torch.Tensor] | None = None,
+) -> list[str]:
+    """Match a question against the graph's unique detector labels via CLIP text features."""
+    if not unique_labels or clip_model is None or clip_processor is None:
+        return []
+    labels = [l for l in unique_labels if l and str(l).strip()]
+    if not labels:
+        return []
+
+    q_feat = _clip_encode_text([query], clip_model, clip_processor, device)
+
+    missing = [l for l in labels if label_feat_cache is None or l not in label_feat_cache]
+    if missing:
+        prompts = [f"a photo of a {l.lower()}" for l in missing]
+        feats = _clip_encode_text(prompts, clip_model, clip_processor, device)
+        if label_feat_cache is not None:
+            for l, f in zip(missing, feats):
+                label_feat_cache[l] = f.detach().cpu()
+        else:
+            local_map = {l: f for l, f in zip(missing, feats)}
+            lbl_feats = torch.stack([local_map[l] for l in labels], dim=0).to(device)
+            sims = (lbl_feats @ q_feat.T).squeeze(-1).tolist()
+            if isinstance(sims, float):
+                sims = [sims]
+            ranked = sorted(zip(sims, labels), key=lambda x: x[0], reverse=True)
+            return [l for s, l in ranked[:top_k] if s >= min_sim]
+
+    lbl_feats = torch.stack([label_feat_cache[l] for l in labels], dim=0).to(device)
+    sims = (lbl_feats @ q_feat.T).squeeze(-1).tolist()
+    if isinstance(sims, float):
+        sims = [sims]
+    ranked = sorted(zip(sims, labels), key=lambda x: x[0], reverse=True)
+    med = sorted(sims)[len(sims) // 2] if sims else 0.0
+    return [l for s, l in ranked[:top_k] if s >= min_sim and (s - med) >= 0.05]
+
+
+@torch.no_grad()
+def clip_score_paths(
+    question: str,
+    keyframe_paths: list[str],
+    clip_model,
+    clip_processor,
+    device: str = "cuda",
+    batch_size: int = 32,
+    image_feat_cache: dict[str, torch.Tensor] | None = None,
+) -> tuple[list[str], list[float]]:
+    """Return ``(valid_paths, clip_cosine_scores)`` in input order (batched + cached)."""
+    if not keyframe_paths or clip_model is None or clip_processor is None:
+        return [], []
+
+    text_feat = _clip_encode_text([question], clip_model, clip_processor, device)
+
+    valid_paths: list[str] = []
+    cached_feats: dict[str, torch.Tensor] = {}
+    to_encode_paths: list[str] = []
+    to_encode_imgs: list[Image.Image] = []
+
+    for p in keyframe_paths:
+        if image_feat_cache is not None and p in image_feat_cache:
+            valid_paths.append(p)
+            cached_feats[p] = image_feat_cache[p]
+            continue
+        try:
+            img = Image.open(p).convert("RGB")
+            valid_paths.append(p)
+            to_encode_paths.append(p)
+            to_encode_imgs.append(img)
+        except Exception:
+            continue
+
+    if not valid_paths:
+        return [], []
+
+    for start in range(0, len(to_encode_imgs), batch_size):
+        batch_imgs = to_encode_imgs[start : start + batch_size]
+        batch_paths = to_encode_paths[start : start + batch_size]
+        image_inputs = clip_processor(images=batch_imgs, return_tensors="pt").to(device)
+        feats = clip_model.get_image_features(**image_inputs)
+        if not torch.is_tensor(feats):
+            feats = feats.pooler_output
+        feats = feats / (feats.norm(dim=-1, keepdim=True) + 1e-6)
+        feats_cpu = feats.detach().cpu()
+        for p, f in zip(batch_paths, feats_cpu):
+            cached_feats[p] = f
+            if image_feat_cache is not None:
+                image_feat_cache[p] = f
+
+    all_feats = torch.stack([cached_feats[p] for p in valid_paths], dim=0).to(device)
+    scores = (all_feats @ text_feat.T).squeeze(-1).tolist()
+    if isinstance(scores, float):
+        scores = [scores]
+    return valid_paths, [float(s) for s in scores]
+
+
 @torch.no_grad()
 def clip_rerank_paths(
     question: str,
@@ -211,60 +339,25 @@ def clip_rerank_paths(
     clip_processor,
     top_k: int = 8,
     device: str = "cuda",
+    batch_size: int = 32,
+    image_feat_cache: dict[str, torch.Tensor] | None = None,
 ) -> list[str]:
     """CLIP-score ``keyframe_paths`` against ``question``; return top-k paths."""
-    if not keyframe_paths:
+    if not keyframe_paths or top_k <= 0:
         return []
-
-    images = []
-    valid_paths = []
-
-    for p in keyframe_paths:
-        try:
-            img = Image.open(p).convert("RGB")
-            images.append(img)
-            valid_paths.append(p)
-        except Exception:
-            continue
-
-    if not images:
+    valid_paths, scores = clip_score_paths(
+        question=question,
+        keyframe_paths=keyframe_paths,
+        clip_model=clip_model,
+        clip_processor=clip_processor,
+        device=device,
+        batch_size=batch_size,
+        image_feat_cache=image_feat_cache,
+    )
+    if not valid_paths:
         return []
-
-    text_inputs = clip_processor(
-        text=[question],
-        return_tensors="pt",
-        padding=True,
-        truncation=True,
-    ).to(device)
-
-    text_feat = clip_model.get_text_features(**text_inputs)
-
-    if not torch.is_tensor(text_feat):
-        text_feat = text_feat.pooler_output
-
-    text_feat = text_feat / (text_feat.norm(dim=-1, keepdim=True) + 1e-6)
-
-    scores = []
-
-    for img in images:
-        image_inputs = clip_processor(
-            images=[img],
-            return_tensors="pt",
-        ).to(device)
-
-        image_feat = clip_model.get_image_features(**image_inputs)
-
-        if not torch.is_tensor(image_feat):
-            image_feat = image_feat.pooler_output
-
-        image_feat = image_feat / (image_feat.norm(dim=-1, keepdim=True) + 1e-6)
-
-        sim = (image_feat @ text_feat.T).item()
-        scores.append(sim)
-
     order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
     order = order[:top_k]
-
     return [valid_paths[i] for i in order]
 
 
@@ -276,6 +369,7 @@ def clip_rerank_keyframes(
     clip_processor,
     top_k: int = 8,
     device: str = "cuda",
+    image_feat_cache: dict[str, torch.Tensor] | None = None,
 ) -> list[Image.Image]:
     ranked = clip_rerank_paths(
         question=question,
@@ -284,6 +378,7 @@ def clip_rerank_keyframes(
         clip_processor=clip_processor,
         top_k=top_k,
         device=device,
+        image_feat_cache=image_feat_cache,
     )
     images: list[Image.Image] = []
     for p in ranked:
@@ -292,6 +387,60 @@ def clip_rerank_keyframes(
         except Exception:
             continue
     return images
+
+
+def _sort_paths_chronologically(paths: list[str]) -> list[str]:
+    """Sort frame paths by integer frame index (ascending) while deduplicating."""
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    uniq.sort(key=lambda p: (_frame_index_from_path(p) if _frame_index_from_path(p) is not None else 10**9, p))
+    return uniq
+
+
+def _select_recent_anchor_paths(causal_frames: list[str], n_recent: int) -> list[str]:
+    """Select ``t_q`` and a dense logarithmic tail immediately preceding ``t_q``."""
+    if not causal_frames or n_recent <= 0:
+        return []
+    n = len(causal_frames)
+    if n <= n_recent:
+        return list(causal_frames)
+    # Offsets from the end: 0 (t_q), 2, 5, 9, 15, 23, 35, 50 ...
+    offsets = [0, 2, 5, 10, 18, 30, 45, 65]
+    picked_idx: list[int] = []
+    for off in offsets:
+        idx = n - 1 - off
+        if idx >= 0 and idx not in picked_idx:
+            picked_idx.append(idx)
+        if len(picked_idx) >= n_recent:
+            break
+    # Fill remaining from the very end if video is short
+    for idx in range(n - 1, -1, -1):
+        if len(picked_idx) >= n_recent:
+            break
+        if idx not in picked_idx:
+            picked_idx.append(idx)
+    return [causal_frames[i] for i in sorted(picked_idx)]
+
+
+def _uniform_sample_inclusive(items: list, limit: int) -> list:
+    """Uniformly sample up to ``limit`` items including both start and end."""
+    n = len(items)
+    if limit <= 0 or n <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[-1]]
+    idxs = [int(round(i * (n - 1) / float(limit - 1))) for i in range(limit)]
+    out = []
+    seen = set()
+    for idx in idxs:
+        if idx not in seen:
+            seen.add(idx)
+            out.append(items[idx])
+    return out
 
 def _frame_index_from_path(path: str) -> int | None:
     """Extract the integer frame index from a ``frame_000123.png`` filename."""
@@ -307,7 +456,16 @@ def _uniform_sample(items: list, limit: int) -> list:
     return [items[int(i * step)] for i in range(limit)]
 
 
-def qa_to_item(qa: QAItem, clip_model, clip_processor, clip_device):
+def qa_to_item(
+    qa: QAItem,
+    clip_model,
+    clip_processor,
+    clip_device,
+    *,
+    clip_top_k: int = 32,
+    image_feat_cache: dict | None = None,
+    label_feat_cache: dict | None = None,
+):
     return {
         "qid": qa.qid,
         "q_id": qa.qid,
@@ -323,10 +481,213 @@ def qa_to_item(qa: QAItem, clip_model, clip_processor, clip_device):
         "_clip_model": clip_model,
         "_clip_processor": clip_processor,
         "_clip_device": clip_device,
-        "_clip_top_k": 32,
+        "_clip_top_k": clip_top_k,
+        "_clip_img_cache": image_feat_cache,
+        "_clip_lbl_cache": label_feat_cache,
     }
 
-def build_directme_prior_text(spatial_items: list[dict], max_items: int = 12) -> str:
+def _is_reachability_question(question: str) -> bool:
+    q = (question or "").lower()
+    return bool(re.search(r"\b(reach|touch|grab|pick up|get .* now|within reach|arm'?s reach)\b", q))
+
+
+def _is_distance_comparison_question(question: str) -> bool:
+    q = (question or "").lower()
+    return bool(re.search(r"\b(closer|farther|further|nearest|farthest|distance between)\b", q))
+
+
+def _strip_reach_clause(nl: str) -> str:
+    """Remove misleading '(within reach)' / '(out of reach)' suffixes from natural_language."""
+    return re.sub(r"\s*\((?:within|out of) reach\)\s*", "", str(nl or "")).strip()
+
+
+_BEARING_QUESTION = re.compile(
+    r"\brelative to me\b|\bfrom me\b|\bwhich direction\b|\bin which direction\b|\bwhich side\b"
+    r"|\bon my (?:left|right)\b|\bto my (?:left|right|front|back)\b|\bwhere am i\b|\bfacing\b"
+    r"|\blooking at\b|\bbehind me\b|\bin front of me\b|\bwhere is my\b|\bwhere did i\b|\bwhere was i\b"
+    r"|\bpassing\b|\bpassed by\b",
+    re.IGNORECASE,
+)
+
+
+def _is_bearing_question(question: str) -> bool:
+    """Egocentric bearing/direction question ("Where is X relative to me?").
+
+    These are answered better from the prior-first spatial memory (the VLM's own
+    left/right/front judgement from frames is unreliable), whereas reachability,
+    distance-comparison and counting questions need the opposite, visual-first
+    stance, so they are excluded here.
+    """
+    if _is_reachability_question(question) or _is_distance_comparison_question(question):
+        return False
+    if re.search(r"\bhow many\b|\bcount\b", (question or "").lower()):
+        return False
+    return bool(_BEARING_QUESTION.search(question or ""))
+
+
+def build_directme_prior_text(
+    spatial_items: list[dict],
+    max_items: int = 12,
+    *,
+    enhanced: bool = False,
+    clean_prior: bool = False,
+    question: str = "",
+    wants_count: bool = False,
+    ego_summary: str = "",
+) -> str:
+    sections: list[str] = []
+    if (enhanced or clean_prior) and ego_summary:
+        sections.append(ego_summary)
+
+    if clean_prior:
+        # v0.8b precision-gated spatial memory:
+        #   - Never emit misleading "reachable=True / (within reach)" from a 10m radius
+        #   - Never bias two-object distance comparisons with one-sided detections
+        #   - Never flood counting questions with fragmented track IDs
+        #   - Preserve natural-language egocentric bearings & nearby orientation
+        #     landmarks (which drove +14pp on Position & Orientation)
+        pos = [it for it in spatial_items if it.get("match_type") != "fallback"]
+        is_reach = _is_reachability_question(question)
+        is_comp = _is_distance_comparison_question(question)
+
+        # Keep reliable multi-frame detections first, without overly strict cutoff
+        reliable_pos = [
+            it for it in pos
+            if int(it.get("obs_count") or 0) >= 2 and float(it.get("reliability") or 0.0) >= 0.45
+        ]
+        if not reliable_pos:
+            reliable_pos = [it for it in pos if float(it.get("reliability") or 0.0) >= 0.40][:10]
+
+        if wants_count:
+            if reliable_pos:
+                by_lbl: dict[str, list[tuple[float, float]]] = {}
+                for it in reliable_pos[:12]:
+                    lbl = str(it.get("label") or "object")
+                    t0 = float(it.get("first_seen_s") or 0.0)
+                    t1 = float(it.get("last_seen_s") or t0)
+                    by_lbl.setdefault(lbl, []).append((t0, t1))
+                hints = []
+                for lbl, spans in list(by_lbl.items())[:4]:
+                    spans.sort()
+                    span_txt = ", ".join(f"{a:.0f}-{b:.0f}s" for a, b in spans[:5])
+                    hints.append(f"{lbl} seen around [{span_txt}]")
+                sections.append(
+                    "Detected appearance windows (verify true distinct count directly in the frames): "
+                    + "; ".join(hints) + "."
+                )
+        elif is_comp:
+            # Only show distances if >= 2 distinct object labels were matched;
+            # otherwise a one-sided detection systematically biases the VLM.
+            uniq_lbls = {str(it.get("label") or "").lower() for it in reliable_pos}
+            if len(uniq_lbls) >= 2:
+                best_per_lbl: dict[str, dict] = {}
+                for it in reliable_pos:
+                    lk = str(it.get("label") or "").lower()
+                    if lk not in best_per_lbl:
+                        best_per_lbl[lk] = it
+                lines = ["Egocentric positions of matched objects at t_q (verify relative distances in the frames):"]
+                for i, it in enumerate(list(best_per_lbl.values())[:6], 1):
+                    seen_txt = ""
+                    if it.get("first_seen_s") is not None and it.get("last_seen_s") is not None:
+                        seen_txt = f", seen {it['first_seen_s']:.0f}-{it['last_seen_s']:.0f}s"
+                    nl = _strip_reach_clause(it.get("natural_language", ""))
+                    lines.append(
+                        f"{i}. {it.get('label')}: {nl} (relation={it.get('relation')}, "
+                        f"approx_dist~{it.get('distance_m'):.1f}m{seen_txt})"
+                    )
+                sections.append("\n".join(lines))
+        elif reliable_pos:
+            lines = ["Egocentric spatial memory relative to current camera orientation at t_q:"]
+            for i, it in enumerate(reliable_pos[:12], 1):
+                color = it.get("color")
+                color_txt = f" [{color}]" if color and color != "unknown" else ""
+                seen_txt = ""
+                if it.get("first_seen_s") is not None and it.get("last_seen_s") is not None:
+                    seen_txt = f", seen {it['first_seen_s']:.0f}-{it['last_seen_s']:.0f}s ({it.get('obs_count', 1)} obs)"
+                nl = _strip_reach_clause(it.get("natural_language", ""))
+                reach_note = " — judge arm's-reach directly from the final visual frames" if is_reach else ""
+                lines.append(
+                    f"{i}. {it.get('label')}{color_txt}: {nl} (relation={it.get('relation')}{seen_txt}){reach_note}"
+                )
+            sections.append("\n".join(lines))
+        else:
+            # No direct object match: keep up to 4 persistent nearby landmarks
+            # for camera-orientation context (without misleading within-reach flags).
+            nearby = [
+                it for it in spatial_items
+                if float(it.get("distance_m") or 999.0) <= 5.5 and int(it.get("obs_count") or 0) >= 2
+            ][:4]
+            if nearby:
+                lines = ["Nearby persistent landmarks for current camera orientation at t_q:"]
+                for i, it in enumerate(nearby, 1):
+                    nl = _strip_reach_clause(it.get("natural_language", ""))
+                    lines.append(
+                        f"{i}. {it.get('label')}: {nl} "
+                        f"(seen {it.get('first_seen_s', 0):.0f}-{it.get('last_seen_s', 0):.0f}s)"
+                    )
+                sections.append("\n".join(lines))
+
+        return "\n".join(sections) if sections else ""
+
+    if enhanced:
+        pos = [it for it in spatial_items if it.get("match_type") != "fallback"]
+        if pos:
+            if wants_count:
+                # Prefer persistent multi-observation tracks first so noisy
+                # 1-frame fragments do not overwhelm the prompt on count Qs.
+                persistent = [it for it in pos if int(it.get("obs_count") or 0) >= 2]
+                ordered = persistent + [it for it in pos if int(it.get("obs_count") or 0) < 2]
+                cap = min(max_items, 12)
+                sections.append(
+                    f"Matched candidate tracks: {len(pos)} total ({len(persistent)} multi-frame tracks). "
+                    "Note: automatic tracking may split one physical object across multiple tracks or miss "
+                    "occluded instances; verify the true distinct count visually in the chronological frames."
+                )
+            else:
+                ordered = pos
+                cap = min(max_items, 16)
+            lines = []
+            for i, it in enumerate(ordered[:cap], 1):
+                color = it.get("color")
+                color_txt = f", color={color}" if color and color != "unknown" else ""
+                rel = it.get("reliability")
+                rel_txt = f", rel={rel:.2f}" if isinstance(rel, float) else ""
+                seen_txt = ""
+                if it.get("first_seen_s") is not None and it.get("last_seen_s") is not None:
+                    seen_txt = f", seen={it['first_seen_s']:.0f}-{it['last_seen_s']:.0f}s ({it.get('obs_count', 1)} obs)"
+                tag = ""
+                if it.get("match_type") == "option_match":
+                    tag = " [option match]"
+                elif it.get("match_type") == "semantic_match":
+                    tag = " [semantic match]"
+                lines.append(
+                    f"{i}. object={it.get('label')}{color_txt}, "
+                    f"relation={it.get('relation')}, "
+                    f"distance={it.get('distance_m'):.2f}m, "
+                    f"reachable={it.get('reachable')}"
+                    f"{seen_txt}{rel_txt}{tag}, "
+                    f"description={it.get('natural_language')}"
+                )
+            sections.append("\n".join(lines))
+        else:
+            # No positive object match: keep only a compact nearby-landmark
+            # summary rather than 32 distracting weak-match lines.
+            nearby = [
+                it for it in spatial_items
+                if float(it.get("distance_m") or 999.0) <= 5.0 and int(it.get("obs_count") or 0) >= 2
+            ][:4]
+            if nearby:
+                lines = ["No direct target object match in the graph. Nearby persistent landmarks for orientation context:"]
+                for i, it in enumerate(nearby, 1):
+                    lines.append(
+                        f"{i}. {it.get('label')}: {it.get('natural_language')} "
+                        f"(seen {it.get('first_seen_s', 0):.0f}-{it.get('last_seen_s', 0):.0f}s)"
+                    )
+                sections.append("\n".join(lines))
+            elif not sections:
+                sections.append("No direct target object match in the scene graph; rely on the chronological video frames.")
+        return "\n".join(sections)
+
     if not spatial_items:
         return "No relevant DirectMe spatial memory was retrieved."
 
@@ -407,6 +768,433 @@ def load_graph(graph_json: str | None, pipeline_summary: str | None):
     )
 
 
+# ---------------------------------------------------------------------------
+# Per-question evidence preparation
+#
+# The stages below are shared by run_query (internal evaluator) and by
+# examples/evaluate_ucsbench_vlm.py (public entrypoint), so the two always
+# retrieve, select frames and build the prompt the same way.
+# ---------------------------------------------------------------------------
+
+def causal_video_frames(frames_root, video_uid, ts_s: float, input_fps: float = 1.0) -> list[str]:
+    """Frame paths of one video from its start up to and including the question time."""
+    from directme.datasets.frame_paths import iter_video_frames
+
+    if not frames_root or not video_uid:
+        return []
+    fps = max(float(input_fps), 1e-6)
+    return [
+        p for p in iter_video_frames(frames_root, str(video_uid))
+        if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s + 0.5
+    ]
+
+
+def has_positive_match(ctx) -> bool:
+    """Whether at least one retrieved node matched the question (not a fallback node)."""
+    return any(getattr(it, "match_type", "matched") != "fallback" for it in ctx.items)
+
+
+def retrieve_spatial_context(
+    graph,
+    question: str,
+    options_plain: str,
+    ts_s: float,
+    current_pose,
+    *,
+    lang: str = "en",
+    top_k: int = 32,
+    reachable_radius_m: float = 10.0,
+    strict_causal: bool = True,
+    soft_scoring: bool = True,
+    enhanced_retrieval: bool = False,
+    semantic_label_sim: float = 0.85,
+    clip_model=None,
+    clip_processor=None,
+    clip_device: str = "cuda",
+    label_feat_cache: dict | None = None,
+):
+    """Retrieve the subgraph for one question and render it as egocentric items.
+
+    Returns ``(ctx, spatial_items)``: the retrieved context and the per-node
+    display fields the prior text is built from. Under ``enhanced_retrieval``
+    node matching is vocabulary- and option-aware, and a CLIP text-to-label
+    fallback runs when lexical matching still finds no positive node.
+    """
+    from directme.retrieval.retriever import GraphRetriever
+
+    retriever = GraphRetriever(
+        graph,
+        reachable_radius_m=reachable_radius_m,
+        strict_causal=strict_causal,
+        soft_scoring=soft_scoring,
+        vocab_match=enhanced_retrieval,
+    )
+    ctx = retriever.retrieve(
+        question, current_pose,
+        top_k=top_k,
+        language=lang,
+        as_of_timestamp=ts_s,                # use only observations before ts_s
+        options_text=options_plain if enhanced_retrieval else None,
+    )
+
+    if enhanced_retrieval and not has_positive_match(ctx) and clip_model is not None and semantic_label_sim > 0:
+        causal_labels = sorted({
+            n.semantic_label for n in graph.nodes.values()
+            if n.semantic_label and (
+                not strict_causal
+                or (n.first_seen is not None and float(n.first_seen) <= ts_s)
+            )
+        })
+        sem_hits = clip_match_graph_labels(
+            query=question,
+            unique_labels=causal_labels,
+            clip_model=clip_model,
+            clip_processor=clip_processor,
+            device=clip_device,
+            top_k=3,
+            min_sim=semantic_label_sim,
+            label_feat_cache=label_feat_cache,
+        )
+        if sem_hits:
+            ctx = retriever.retrieve(
+                question, current_pose,
+                top_k=top_k,
+                language=lang,
+                as_of_timestamp=ts_s,
+                options_text=options_plain,
+                semantic_labels=sem_hits,
+            )
+
+    # render_egocentric is already called internally by GraphRetriever.
+    # relation   = classify_egocentric_relation(T_cam_from_world @ p_world)
+    # distance_m = ||p_cam||₂ (rigid transforms preserve Euclidean distance)
+    # reachable  = distance_m ≤ reachable_radius_m
+    spatial_items = []
+    for it in ctx.items:
+        causal_obs = [
+            o for o in it.node.observations
+            if (not strict_causal) or float(o.timestamp) <= ts_s
+        ]
+        obs_ts = [float(o.timestamp) for o in causal_obs]
+        spatial_items.append(
+            {
+                "node_id":          it.node.node_id,
+                "label":            it.node.semantic_label,
+                "color":            it.node.attributes.get("color"),
+                "p_world":          [round(v, 3) for v in it.node.p_world.tolist()],
+                "relation":         it.egocentric["relation"],
+                "distance_m":       it.egocentric["distance_m"],
+                "reachable":        it.egocentric["reachable"],
+                "natural_language": it.egocentric["natural_language"],
+                "match_type":       it.match_type,
+                "reliability":      it.reliability.get("reliability") if it.reliability else None,
+                "obs_count":        len(causal_obs),
+                "first_seen_s":     round(min(obs_ts), 1) if obs_ts else None,
+                "last_seen_s":      round(max(obs_ts), 1) if obs_ts else None,
+                "keyframes":        it.keyframes or it.node.keyframes,
+            }
+        )
+    return ctx, spatial_items
+
+
+def build_question_prior(
+    question: str,
+    spatial_items: list[dict[str, Any]],
+    ctx,
+    *,
+    wants_count: bool = False,
+    enhanced_retrieval: bool = False,
+    clean_prior: bool = False,
+    typed_prior: bool = False,
+) -> tuple[str, bool]:
+    """Prior text for the MC prompt, and whether the bearing-question exception applied."""
+    from directme.retrieval.retriever import summarize_ego_trajectory
+
+    ego_summary = (
+        summarize_ego_trajectory(ctx.ego_pose_timeline, ctx.place_visit_timeline)
+        if enhanced_retrieval
+        else ""
+    )
+    # Bearing questions keep the v0.7 prior + prior-first template under
+    # --clean_prior; every other question type gets the v0.8 treatment.
+    bearing_first = typed_prior and clean_prior and _is_bearing_question(question) and not wants_count
+    prior_text = build_directme_prior_text(
+        spatial_items,
+        max_items=32,
+        enhanced=enhanced_retrieval,
+        clean_prior=clean_prior and not bearing_first,
+        question=question,
+        wants_count=wants_count,
+        ego_summary=ego_summary,
+    )
+    return prior_text, bearing_first
+
+
+def clip_query_text(question: str, options: dict[str, str]) -> str:
+    """Text the frames are CLIP-reranked against: the question plus its options."""
+    return question + "\n" + "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
+
+
+def select_hybrid_frames(
+    ctx,
+    clip_query: str,
+    *,
+    budget: int,
+    causal_frames: list[str],
+    temporal_backbone_ratio: float,
+    frames_root: str | None = None,
+    clip_model=None,
+    clip_processor=None,
+    clip_device: str = "cuda",
+    image_feat_cache: dict | None = None,
+) -> tuple[list[str], int, int]:
+    """v0.7 hybrid strictly-causal frame assembly.
+
+    A. Recent / current-moment anchor frames up to t_q
+    B. Uniform temporal backbone over [0, t_q]
+    C. Positively-matched graph keyframes, CLIP-reranked
+    D. Any remaining slots filled with CLIP-reranked causal frames
+    Returns ``(paths in chronological order, n_graph_keyframes, n_fallback_keyframes)``.
+    """
+    picked: list[str] = []
+    picked_set: set[str] = set()
+
+    def _add_paths(ps: list[str]) -> int:
+        added = 0
+        for p in ps:
+            if p and p not in picked_set and len(picked) < budget:
+                picked.append(p)
+                picked_set.add(p)
+                added += 1
+        return added
+
+    # A. Recent / current-time anchor frames (always includes t_q)
+    n_recent = min(8, max(3, budget // 8))
+    _add_paths(_select_recent_anchor_paths(causal_frames, n_recent))
+
+    # B. Uniform temporal backbone across [0, t_q]
+    n_backbone = min(
+        budget - len(picked),
+        max(0, int(round(budget * float(temporal_backbone_ratio)))),
+    )
+    _add_paths(_uniform_sample_inclusive(causal_frames, n_backbone))
+
+    # C. Positively-matched graph keyframes (CLIP-reranked)
+    remaining = budget - len(picked)
+    n_graph_keyframes = 0
+    pos_graph_paths = [
+        p for p in collect_keyframe_paths(ctx, frames_root=frames_root, positive_only=True)
+        if p not in picked_set
+    ]
+    if remaining > 0 and pos_graph_paths:
+        ranked_graph = clip_rerank_paths(
+            question=clip_query,
+            keyframe_paths=pos_graph_paths,
+            clip_model=clip_model,
+            clip_processor=clip_processor,
+            top_k=remaining,
+            device=clip_device,
+            image_feat_cache=image_feat_cache,
+        )
+        n_graph_keyframes = _add_paths(ranked_graph)
+
+    # D. Fill any remaining slots (incl. zero-retrieval cases) from
+    # CLIP-reranked original causal frames.
+    remaining = budget - len(picked)
+    if remaining > 0 and causal_frames:
+        pool = [p for p in _uniform_sample_inclusive(causal_frames, 256) if p not in picked_set]
+        if pool:
+            ranked_orig = clip_rerank_paths(
+                question=clip_query,
+                keyframe_paths=pool,
+                clip_model=clip_model,
+                clip_processor=clip_processor,
+                top_k=remaining,
+                device=clip_device,
+                image_feat_cache=image_feat_cache,
+            )
+            _add_paths(ranked_orig)
+
+    # E. Strict chronological ordering
+    return _sort_paths_chronologically(picked), n_graph_keyframes, len(picked) - n_graph_keyframes
+
+
+def select_graph_keyframes(
+    ctx,
+    clip_query: str,
+    *,
+    frames_root: str | None,
+    video_uid: str | None,
+    ts_s: float,
+    input_fps: float = 1.0,
+    clip_top_k: int = 32,
+    min_keyframes: int = 8,
+    clip_model=None,
+    clip_processor=None,
+    clip_device: str = "cuda",
+    image_feat_cache: dict | None = None,
+) -> tuple[list[str], int, int]:
+    """v0.6 selection: CLIP-reranked graph keyframes.
+
+    When fewer than ``min_keyframes`` survive, they are topped up with
+    CLIP-selected original frames from before the question time so the VLM
+    always has visual evidence. Returns ``(paths, n_graph_keyframes, n_fallback_keyframes)``.
+    """
+    keyframe_paths = collect_keyframe_paths(ctx, frames_root=frames_root)
+    ranked = clip_rerank_paths(
+        question=clip_query,
+        keyframe_paths=keyframe_paths,
+        clip_model=clip_model,
+        clip_processor=clip_processor,
+        top_k=clip_top_k,
+        device=clip_device,
+        image_feat_cache=image_feat_cache,
+    )
+    n_graph_keyframes = len(ranked)
+    n_fallback_keyframes = 0
+
+    if n_graph_keyframes < min_keyframes and frames_root:
+        already = set(keyframe_paths)
+        causal_frames = [
+            p for p in causal_video_frames(frames_root, video_uid, ts_s, input_fps)
+            if p not in already
+        ]
+        causal_frames = _uniform_sample(causal_frames, 256)
+        if causal_frames:
+            filler = clip_rerank_paths(
+                question=clip_query,
+                keyframe_paths=causal_frames,
+                clip_model=clip_model,
+                clip_processor=clip_processor,
+                top_k=max(0, min(min_keyframes, clip_top_k) - n_graph_keyframes),
+                device=clip_device,
+                image_feat_cache=image_feat_cache,
+            )
+            ranked = ranked + filler
+            n_fallback_keyframes = len(filler)
+
+    return ranked, n_graph_keyframes, n_fallback_keyframes
+
+
+def prepare_question_evidence(
+    graph,
+    item: dict[str, Any],
+    *,
+    language: str | None = None,
+    top_k: int = 32,
+    reachable_radius_m: float = 10.0,
+    frames_root: str | None = None,
+    input_fps: float = 1.0,
+    min_keyframes: int = 8,
+    strict_causal: bool = True,
+    soft_scoring: bool = True,
+    enhanced_retrieval: bool = False,
+    temporal_backbone_ratio: float = 0.50,
+    semantic_label_sim: float = 0.85,
+    clean_prior: bool = False,
+    typed_prior: bool = False,
+    max_keyframes: int = 32,
+    clip_model=None,
+    clip_processor=None,
+    clip_device: str = "cuda",
+    image_feat_cache: dict | None = None,
+    label_feat_cache: dict | None = None,
+) -> dict[str, Any]:
+    """Everything the VLM needs for one multiple-choice question except generation.
+
+    ``run_query`` (internal evaluator) and ``examples/evaluate_ucsbench_vlm.py``
+    (public entrypoint) both go through this for retrieval, prior text, frame
+    selection and the prompt, so the two cannot drift apart. ``item`` needs
+    ``question``, ``options`` (letter -> text), ``question_timestamps`` and
+    ``video_uid``. Returns the prompt, the frame paths in the order they must
+    be shown, and the retrieval telemetry.
+    """
+    from directme.retrieval.pose_lookup import pose_from_graph_timeline
+    from directme.retrieval.query_parser import parse_query
+
+    question = str(item["question"])
+    options: dict[str, str] = dict(item.get("options", {}))
+    if not options:
+        raise ValueError("prepare_question_evidence needs a multiple-choice item with options")
+    lang = language or ("zh" if re.search(r"[\u4e00-\u9fff]", question) else "en")
+    options_plain = " ".join(str(v) for v in options.values())
+    ts_s = _ts_sec(item["question_timestamps"])
+
+    current_pose = pose_from_graph_timeline(graph, timestamp=ts_s)
+    ctx, spatial_items = retrieve_spatial_context(
+        graph, question, options_plain, ts_s, current_pose,
+        lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
+        strict_causal=strict_causal, soft_scoring=soft_scoring,
+        enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
+        clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+        label_feat_cache=label_feat_cache,
+    )
+
+    intent = parse_query(question, language=lang)
+    prior_text, bearing_first = build_question_prior(
+        question, spatial_items, ctx,
+        wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
+        clean_prior=clean_prior, typed_prior=typed_prior,
+    )
+    clip_query = clip_query_text(question, options)
+
+    if enhanced_retrieval:
+        selected_paths, n_graph_keyframes, n_fallback_keyframes = select_hybrid_frames(
+            ctx, clip_query,
+            budget=max(1, int(max_keyframes)),
+            causal_frames=causal_video_frames(frames_root, item.get("video_uid"), ts_s, input_fps),
+            temporal_backbone_ratio=temporal_backbone_ratio,
+            frames_root=frames_root,
+            clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+            image_feat_cache=image_feat_cache,
+        )
+        fps = max(float(input_fps), 1e-6)
+        frame_ts_list = [round((_frame_index_from_path(p) or 0) / fps, 1) for p in selected_paths]
+    else:
+        selected_paths, n_graph_keyframes, n_fallback_keyframes = select_graph_keyframes(
+            ctx, clip_query,
+            frames_root=frames_root, video_uid=item.get("video_uid"), ts_s=ts_s, input_fps=input_fps,
+            clip_top_k=max_keyframes, min_keyframes=min_keyframes,
+            clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+            image_feat_cache=image_feat_cache,
+        )
+        frame_ts_list = None
+
+    prompt = build_mc_prompt_with_prior(
+        question=question,
+        options=options,
+        prior_text=prior_text,
+        timestamp_s=ts_s,
+        frame_timestamps_s=frame_ts_list,
+        visual_first=clean_prior and not bearing_first,
+    )
+    return {
+        "question":            question,
+        "options":             options,
+        "language":            lang,
+        "timestamp_s":         ts_s,
+        "prompt":              prompt,
+        "frame_paths":         selected_paths,
+        "frame_timestamps_s":  frame_ts_list,
+        "prior_text":          prior_text,
+        "spatial_items":       spatial_items,
+        "num_keyframes":       len(selected_paths),
+        "num_graph_keyframes": n_graph_keyframes,
+        "num_fallback_keyframes": n_fallback_keyframes,
+        "zero_retrieval":      (not has_positive_match(ctx)) if enhanced_retrieval else (ctx.count == 0),
+        "matched_count":       ctx.count,
+        "reachable_count":     ctx.reachable_count,
+        "intent": {
+            "labels":             intent.labels,
+            "colors":             intent.colors,
+            "rooms":              intent.rooms,
+            "wants_location":     intent.wants_location,
+            "wants_count":        intent.wants_count,
+            "wants_reachability": intent.wants_reachability,
+            "wants_trajectory":   intent.wants_trajectory,
+        },
+    }
+
 
 # ---------------------------------------------------------------------------
 # Core query function
@@ -424,6 +1212,18 @@ def run_query(
     min_keyframes: int = 8,
     strict_causal: bool = True,
     soft_scoring: bool = True,
+    enhanced_retrieval: bool = False,
+    temporal_backbone_ratio: float = 0.50,
+    semantic_label_sim: float = 0.85,
+    clean_prior: bool = False,
+    prior_first_prompt: bool = False,
+    typed_prior: bool = False,
+    cot: bool = False,
+    qct_specialist: bool = False,
+    qct_visual_marks: bool = False,
+    qct_image_size: int = 896,
+    qct_max_keyframes: int = 36,
+    qct_cluster_radius: float = 1.2,
 ) -> dict[str, Any]:
     """Run the full retrieve-render-generate flow for a single UCS-Bench QA entry.
 
@@ -437,15 +1237,23 @@ def run_query(
        (< ``min_keyframes``), fill up with CLIP-selected *original video
        frames* from before the question time so the VLM always has visual
        evidence (fixes the zero-keyframe blind-guess failure mode).
+       Under ``enhanced_retrieval`` (v0.7), vocabulary-aware + option-aware +
+       CLIP-semantic graph matching reduces zero-retrieval, weak fallback
+       nodes never block original-frame search, and keyframes combine
+       recent ``t_q`` anchors + uniform temporal backbone + graph/CLIP
+       evidence sorted strictly chronologically.
     5. Generate the answer:
        - With options → MC prompt + keyframe PIL images → local VLM → letter
        - Without options → dm.answer() (free text)
     6. Return a result dict with the predicted label and a correctness flag
+
+    Steps 2-4 are the shared helpers above (``retrieve_spatial_context``,
+    ``build_question_prior``, ``select_hybrid_frames`` / ``select_graph_keyframes``);
+    ``prepare_question_evidence`` runs the same ones for the public entrypoint.
     """
     from directme.datasets.frame_paths import iter_video_frames
     from directme.retrieval.pose_lookup import pose_from_graph_timeline
     from directme.retrieval.query_parser import parse_query
-    from directme.retrieval.retriever import GraphRetriever
 
     dm.config.retrieval.top_k = top_k
     dm.config.retrieval.reachable_radius_m = reachable_radius_m
@@ -459,118 +1267,297 @@ def run_query(
         question = item["question"]
         ref_answer = item.get("answer", "")
 
+    options: dict[str, str] = item.get("options", {})
+    options_plain = " ".join(str(v) for v in options.values()) if options else ""
+
     # ── Timestamp → ego pose ───────────────────────────────────────────────────
     ts_s = _ts_sec(item["question_timestamps"])
     current_pose = pose_from_graph_timeline(dm.graph, timestamp=ts_s)
 
     # ── Scene graph retrieval (feeds the spatial_items display fields) ────────
     intent = parse_query(question, language=lang)
-    retriever = GraphRetriever(
-        dm.graph,
-        reachable_radius_m=reachable_radius_m,
-        strict_causal=strict_causal,
-        soft_scoring=soft_scoring,
+    clip_model = item.get("_clip_model")
+    clip_processor = item.get("_clip_processor")
+    clip_device = item.get("_clip_device", "cuda")
+    clip_top_k = item.get("_clip_top_k", 32)
+    img_cache = item.get("_clip_img_cache")
+    lbl_cache = item.get("_clip_lbl_cache")
+
+    ctx, spatial_items = retrieve_spatial_context(
+        dm.graph, question, options_plain, ts_s, current_pose,
+        lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
+        strict_causal=strict_causal, soft_scoring=soft_scoring,
+        enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
+        clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+        label_feat_cache=lbl_cache,
     )
-    ctx = retriever.retrieve(
-        question, current_pose,
-        top_k=top_k,
-        language=lang,
-        as_of_timestamp=ts_s,                # ← key change: use only observations before ts_s
-    )
-    # ── Egocentric spatial relation assembly ──────────────────────────────────
-    # render_egocentric is already called internally by GraphRetriever.
-    # relation   = classify_egocentric_relation(T_cam_from_world @ p_world)
-    # distance_m = ||p_cam||₂ (rigid transforms preserve Euclidean distance)
-    # reachable  = distance_m ≤ reachable_radius_m
-    spatial_items = [
-        {
-            "node_id":          it.node.node_id,
-            "label":            it.node.semantic_label,
-            "color":            it.node.attributes.get("color"),
-            "p_world":          [round(v, 3) for v in it.node.p_world.tolist()],
-            "relation":         it.egocentric["relation"],
-            "distance_m":       it.egocentric["distance_m"],
-            "reachable":        it.egocentric["reachable"],
-            "natural_language": it.egocentric["natural_language"],
-            "match_type":       it.match_type,
-            "reliability":      it.reliability.get("reliability") if it.reliability else None,
-            "keyframes":        it.keyframes or it.node.keyframes,
-        }
-        for it in ctx.items
-    ]
+    # Zero positive graph nodes after lexical and CLIP-semantic matching.
+    has_positive = has_positive_match(ctx)
 
     # ── Answer generation ─────────────────────────────────────────────────────
-    options: dict[str, str] = item.get("options", {})
     predicted_label: str | None = None
     raw_answer: str = ""
     keyframe_images: list = []
     n_graph_keyframes = 0
     n_fallback_keyframes = 0
+    selected_paths: list[str] = []
 
     if options:
-        prior_text = build_directme_prior_text(spatial_items, max_items=32)
-
-        keyframe_paths = collect_keyframe_paths(ctx, frames_root=frames_root)
-
-        clip_model = item.get("_clip_model")
-        clip_processor = item.get("_clip_processor")
-        clip_device = item.get("_clip_device", "cuda")
-        clip_top_k = item.get("_clip_top_k", 32)
-        clip_query = question + "\n" + "\n".join(
-            f"{k}. {v}" for k, v in sorted(options.items())
+        prior_text, bearing_first = build_question_prior(
+            question, spatial_items, ctx,
+            wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
+            clean_prior=clean_prior, typed_prior=typed_prior,
         )
+        clip_query = clip_query_text(question, options)
+        image_size_override: int | None = None
+        counting_extra_rule: str = ""
 
-        keyframe_images = clip_rerank_keyframes(
-            question=clip_query,
-            keyframe_paths=keyframe_paths,
-            clip_model=clip_model,
-            clip_processor=clip_processor,
-            top_k=clip_top_k,
-            device=clip_device,
-        )
-        n_graph_keyframes = len(keyframe_images)
+        if qct_specialist and intent.wants_count:
+            from directme.retrieval.counting import (
+                annotate_image_with_cluster_boxes,
+                classify_count_question,
+                cluster_matched_nodes_3d,
+                select_temporal_peak_indices,
+            )
 
-        # ── Fallback: fill sparse/empty keyframes with original frames ≤ t_q ──
-        # The scene graph is auxiliary evidence; when it retrieves nothing
-        # (vocabulary mismatch, empty causal pool) the MLLM must still see the
-        # video. Sample original frames from before the question time and let
-        # CLIP pick the most question-relevant ones.
-        if n_graph_keyframes < min_keyframes and frames_root:
+            qct_sub = classify_count_question(question)
+            budget = max(8, int(qct_max_keyframes))
+            image_size_override = int(qct_image_size) if qct_image_size > 0 else None
             video_uid = item.get("video_uid")
-            all_frames = iter_video_frames(frames_root, str(video_uid)) if video_uid else []
             fps = max(float(input_fps), 1e-6)
-            causal_frames = [
-                p for p in all_frames
-                if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s + 0.5
-            ]
-            already = set(keyframe_paths)
-            causal_frames = [p for p in causal_frames if p not in already]
-            causal_frames = _uniform_sample(causal_frames, 256)
-            if causal_frames:
-                filler = clip_rerank_keyframes(
-                    question=clip_query,
-                    keyframe_paths=causal_frames,
-                    clip_model=clip_model,
-                    clip_processor=clip_processor,
-                    top_k=max(0, min(min_keyframes, clip_top_k) - n_graph_keyframes),
-                    device=clip_device,
+            causal_frames: list[str] = []
+            if frames_root and video_uid:
+                all_frames = iter_video_frames(frames_root, str(video_uid))
+                causal_frames = [
+                    p for p in all_frames
+                    if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s + 0.5
+                ]
+
+            clusters, frame_to_marks = ([], {})
+            if qct_sub in ("scoped_now", "cumulative"):
+                clusters, frame_to_marks = cluster_matched_nodes_3d(
+                    ctx,
+                    as_of_timestamp=ts_s,
+                    strict_causal=strict_causal,
+                    frames_root=frames_root,
+                    radius_m=float(qct_cluster_radius),
+                    max_clusters=16,
                 )
-                keyframe_images = keyframe_images + filler
-                n_fallback_keyframes = len(filler)
+
+            picked: list[str] = []
+            picked_set: set[str] = set()
+
+            def _add_qct(ps: list[str]) -> int:
+                added = 0
+                for p in ps:
+                    if p and p not in picked_set and len(picked) < budget:
+                        picked.append(p)
+                        picked_set.add(p)
+                        added += 1
+                return added
+
+            peak_ts_summary: list[float] = []
+            if qct_sub == "scoped_now":
+                # Dense 1-fps tail right up to t_q so small current-state objects are crisp.
+                n_tail = min(10, max(4, budget // 3))
+                if causal_frames:
+                    _add_qct(causal_frames[-n_tail:])
+                # Representative keyframes from matched 3D clusters near camera
+                rep_paths = [cl.rep_keyframe_path for cl in clusters if cl.rep_keyframe_path][:6]
+                n_graph_keyframes = _add_qct(rep_paths)
+                # CLIP-reranked evidence from causal video (in case container was shown earlier)
+                rem = budget - len(picked)
+                n_clip = max(0, int(round(rem * 0.55)))
+                if n_clip > 0 and causal_frames:
+                    pool = [p for p in _uniform_sample_inclusive(causal_frames, 320) if p not in picked_set]
+                    if pool:
+                        _add_qct(clip_rerank_paths(
+                            question=clip_query, keyframe_paths=pool,
+                            clip_model=clip_model, clip_processor=clip_processor,
+                            top_k=n_clip, device=clip_device, image_feat_cache=img_cache,
+                        ))
+                # Fill remainder with uniform temporal backbone
+                if len(picked) < budget and causal_frames:
+                    _add_qct(_uniform_sample_inclusive(causal_frames, budget))
+            elif qct_sub == "times":
+                # Temporal peak detection over causal 1-fps frames to capture every repetition.
+                if causal_frames:
+                    _add_qct(causal_frames[-3:])
+                    pool = _uniform_sample_inclusive(causal_frames, 384)
+                    v_paths, scores = clip_score_paths(
+                        question=question, keyframe_paths=pool,
+                        clip_model=clip_model, clip_processor=clip_processor,
+                        device=clip_device, image_feat_cache=img_cache,
+                    )
+                    if v_paths:
+                        step_sec = max(1.0, len(causal_frames) / float(len(v_paths)))
+                        min_gap = max(2, int(round(4.0 / step_sec)))
+                        peak_idxs = select_temporal_peak_indices(
+                            scores, n_peaks=min(10, max(4, budget // 3)),
+                            min_gap=min_gap, window=1,
+                        )
+                        peak_paths = [v_paths[i] for i in peak_idxs]
+                        _add_qct(peak_paths)
+                        # Record centers only (every ~3rd index or top peaks)
+                        center_idxs = select_temporal_peak_indices(
+                            scores, n_peaks=8, min_gap=min_gap, window=0,
+                        )
+                        peak_ts_summary = [
+                            round((_frame_index_from_path(v_paths[i]) or 0) / fps, 0)
+                            for i in center_idxs
+                        ]
+                if len(picked) < budget and causal_frames:
+                    _add_qct(_uniform_sample_inclusive(causal_frames, budget))
+            else:
+                # "cumulative" or other counting:
+                #   1) 1 clean representative frame per 3D-clustered instance (#1..#M)
+                #   2) Recent anchor at t_q
+                #   3) CLIP temporal peaks across [0, t_q] to catch unboxed/missed encounters
+                #   4) Uniform temporal backbone
+                rep_paths = [cl.rep_keyframe_path for cl in clusters if cl.rep_keyframe_path]
+                n_graph_keyframes = _add_qct(rep_paths)
+                if causal_frames:
+                    _add_qct(causal_frames[-2:])
+                    rem = budget - len(picked)
+                    if rem > 0:
+                        pool = _uniform_sample_inclusive(causal_frames, 384)
+                        v_paths, scores = clip_score_paths(
+                            question=question, keyframe_paths=pool,
+                            clip_model=clip_model, clip_processor=clip_processor,
+                            device=clip_device, image_feat_cache=img_cache,
+                        )
+                        if v_paths:
+                            step_sec = max(1.0, len(causal_frames) / float(len(v_paths)))
+                            min_gap = max(2, int(round(4.0 / step_sec)))
+                            peak_idxs = select_temporal_peak_indices(
+                                scores, n_peaks=min(10, max(4, rem // 2)),
+                                min_gap=min_gap, window=0,
+                            )
+                            _add_qct([v_paths[i] for i in peak_idxs])
+                if len(picked) < budget and causal_frames:
+                    _add_qct(_uniform_sample_inclusive(causal_frames, budget))
+
+            n_fallback_keyframes = len(picked) - n_graph_keyframes
+            selected_paths = _sort_paths_chronologically(picked)
+            for p in selected_paths:
+                try:
+                    img = Image.open(p).convert("RGB")
+                    if qct_visual_marks and frame_to_marks.get(p):
+                        img = annotate_image_with_cluster_boxes(img, frame_to_marks[p])
+                    keyframe_images.append(img)
+                except Exception:
+                    continue
+            frame_ts_list = [
+                round((_frame_index_from_path(p) or 0) / fps, 1)
+                for p in selected_paths
+            ]
+
+            # Build focused counting prior text
+            qct_lines: list[str] = []
+            if clusters:
+                mark_note = (
+                    " Numbered boxes (#1, #2, ...) are drawn directly on the frames for these 3D clusters."
+                    if qct_visual_marks
+                    else ""
+                )
+                qct_lines.append(
+                    f"3D-deduplicated candidate instances in world space (r={qct_cluster_radius:.1f}m): "
+                    f"{len(clusters)} distinct clusters.{mark_note}"
+                )
+                for cl in clusters[:12]:
+                    qct_lines.append(
+                        f"- #{cl.cluster_id} {cl.label}: seen {cl.first_seen_s:.0f}-{cl.last_seen_s:.0f}s "
+                        f"({cl.total_obs} obs, rel={cl.max_reliability:.2f}, {cl.distance_m:.1f}m {cl.relation})"
+                    )
+            elif peak_ts_summary:
+                qct_lines.append(
+                    "High-relevance temporal event peaks detected around timestamps: "
+                    + ", ".join(f"{t:.0f}s" for t in peak_ts_summary) + "."
+                )
+            prior_text = "\n".join(qct_lines)
+            if qct_sub == "scoped_now":
+                counting_extra_rule = (
+                    "- Counting rule: focus carefully on the current/final state shown in the latest frames "
+                    "(and relevant container view); count every distinct visible item carefully without under-counting."
+                )
+            elif qct_sub == "times":
+                counting_extra_rule = (
+                    "- Counting rule: scan ALL frames in chronological order and count EVERY distinct occurrence/repetition "
+                    "of the action across different timestamps; do not under-count."
+                )
+            else:
+                counting_extra_rule = (
+                    "- Counting rule: scan ALL frames in chronological order and count EVERY distinct physical instance "
+                    "seen across different locations/timestamps; verify 3D candidate clusters visually (merge duplicates, "
+                    "ignore false detections, and include any unboxed real instances); do not under-count."
+                )
+
+        elif enhanced_retrieval:
+            # v0.7 hybrid strictly-causal frame assembly: recent anchors up to
+            # t_q, a uniform temporal backbone, CLIP-reranked positively matched
+            # graph keyframes, then a CLIP-reranked fill; chronological order.
+            selected_paths, n_graph_keyframes, n_fallback_keyframes = select_hybrid_frames(
+                ctx, clip_query,
+                budget=max(1, int(clip_top_k)),
+                causal_frames=causal_video_frames(frames_root, item.get("video_uid"), ts_s, input_fps),
+                temporal_backbone_ratio=temporal_backbone_ratio,
+                frames_root=frames_root,
+                clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+                image_feat_cache=img_cache,
+            )
+            for p in selected_paths:
+                try:
+                    keyframe_images.append(Image.open(p).convert("RGB"))
+                except Exception:
+                    continue
+            fps = max(float(input_fps), 1e-6)
+            frame_ts_list = [
+                round((_frame_index_from_path(p) or 0) / fps, 1)
+                for p in selected_paths
+            ]
+        else:
+            selected_paths, n_graph_keyframes, n_fallback_keyframes = select_graph_keyframes(
+                ctx, clip_query,
+                frames_root=frames_root, video_uid=item.get("video_uid"), ts_s=ts_s, input_fps=input_fps,
+                clip_top_k=clip_top_k, min_keyframes=min_keyframes,
+                clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+                image_feat_cache=img_cache,
+            )
+            for p in selected_paths:
+                try:
+                    keyframe_images.append(Image.open(p).convert("RGB"))
+                except Exception:
+                    continue
+            frame_ts_list = None
 
         prompt = build_mc_prompt_with_prior(
             question=question,
             options=options,
             prior_text=prior_text,
             timestamp_s=ts_s,
+            frame_timestamps_s=frame_ts_list,
+            visual_first=(
+                (clean_prior or (qct_specialist and intent.wants_count))
+                and not prior_first_prompt
+                and not bearing_first
+            ),
+            cot=cot,
+            extra_rule=counting_extra_rule,
         )
 
-
-        raw_answer = dm.generator.answer_multimodal(
-            system_prompt="",
-            text=prompt,
-            images=keyframe_images,
-        )
+        if image_size_override is not None and hasattr(dm.generator, "max_image_size"):
+            raw_answer = dm.generator.answer_multimodal(
+                system_prompt="",
+                text=prompt,
+                images=keyframe_images,
+                max_image_size=image_size_override,
+            )
+        else:
+            raw_answer = dm.generator.answer_multimodal(
+                system_prompt="",
+                text=prompt,
+                images=keyframe_images,
+            )
 
         predicted_label = parse_option_from_answer(raw_answer)
 
@@ -581,7 +1568,6 @@ def run_query(
             language=lang,
             as_of_timestamp=ts_s,
         )
-
 
     answer_label: str | None = item.get("answer_label")
     is_correct: bool | None = (
@@ -601,7 +1587,7 @@ def run_query(
         "num_keyframes": len(keyframe_images) if options else 0,
         "num_graph_keyframes": n_graph_keyframes if options else 0,
         "num_fallback_keyframes": n_fallback_keyframes if options else 0,
-        "zero_retrieval": (ctx.count == 0),
+        "zero_retrieval": (not has_positive) if enhanced_retrieval else (ctx.count == 0),
 
         "intent": {
             "labels":             intent.labels,
@@ -690,6 +1676,18 @@ def run_batch(
     min_keyframes: int = 8,
     strict_causal: bool = True,
     soft_scoring: bool = True,
+    enhanced_retrieval: bool = False,
+    temporal_backbone_ratio: float = 0.50,
+    semantic_label_sim: float = 0.85,
+    clean_prior: bool = False,
+    prior_first_prompt: bool = False,
+    typed_prior: bool = False,
+    cot: bool = False,
+    qct_specialist: bool = False,
+    qct_visual_marks: bool = False,
+    qct_image_size: int = 896,
+    qct_max_keyframes: int = 36,
+    qct_cluster_radius: float = 1.2,
 ) -> list[dict[str, Any]]:
     from collections import defaultdict
 
@@ -709,6 +1707,18 @@ def run_batch(
                 min_keyframes=min_keyframes,
                 strict_causal=strict_causal,
                 soft_scoring=soft_scoring,
+                enhanced_retrieval=enhanced_retrieval,
+                temporal_backbone_ratio=temporal_backbone_ratio,
+                semantic_label_sim=semantic_label_sim,
+                clean_prior=clean_prior,
+                prior_first_prompt=prior_first_prompt,
+                typed_prior=typed_prior,
+                cot=cot,
+                qct_specialist=qct_specialist,
+                qct_visual_marks=qct_visual_marks,
+                qct_image_size=qct_image_size,
+                qct_max_keyframes=qct_max_keyframes,
+                qct_cluster_radius=qct_cluster_radius,
             )
             results.append(result)
             _print_result(result, verbose=verbose)
@@ -822,10 +1832,11 @@ def load_qa_items_from_dir(qa_dir: str) -> Dict[str, List[QAItem]]:
     - video2qas is keyed by the stripped uid so it matches frames_dir
     """
     video2qas = {}
-    uid2files = {} 
-    
+    uid2files = {}
+
     if not os.path.exists(qa_dir):
-        return {}
+        # A wrong --qa_dir must not end as a "successful" empty result.
+        raise FileNotFoundError(f"QA directory does not exist: {qa_dir}")
 
     json_files = sorted(
         [os.path.join(qa_dir, f) for f in os.listdir(qa_dir) if f.lower().endswith(".json")]
@@ -878,10 +1889,29 @@ def load_qa_items_from_dir(qa_dir: str) -> Dict[str, List[QAItem]]:
 
 def parse_option_from_answer(raw: str) -> str:
     raw = (raw or "").strip()
+    if not raw:
+        return ""
 
-    m = re.search(r"\b(?:Answer|answer)\s*[:：]?\s*([A-E])\b", raw)
-    if m:
-        return m.group(1).upper()
+    # Explicit "Final Answer: X" / "Answer: X" (prefer the LAST match for CoT).
+    ms = re.findall(
+        r"\b(?:final\s+answer|answer)\s*(?:is\s*)?[:：]?\s*\*{0,2}\(?([A-E])\)?\*{0,2}\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if ms:
+        return ms[-1].upper()
+
+    # Exact single letter or leading "X." / "X)"
+    if len(raw) == 1 and raw.upper() in "ABCDE":
+        return raw.upper()
+    if len(raw) >= 2 and raw[0].upper() in "ABCDE" and raw[1] in ".):, \n":
+        return raw[0].upper()
+
+    # Last standalone option letter on the final line (handles CoT without explicit prefix)
+    last_line = raw.splitlines()[-1].strip()
+    ms_line = re.findall(r"\b([A-E])\b", last_line)
+    if ms_line:
+        return ms_line[-1].upper()
 
     m = re.search(r"\b([A-E])\b", raw)
     if m:
@@ -893,14 +1923,70 @@ def parse_option_from_answer(raw: str) -> str:
 
     return ""
 
-def build_mc_prompt_with_prior(question, options, prior_text, timestamp_s=None):
+def build_mc_prompt_with_prior(
+    question,
+    options,
+    prior_text,
+    timestamp_s=None,
+    frame_timestamps_s: list[float] | None = None,
+    *,
+    visual_first: bool = False,
+    cot: bool = False,
+    extra_rule: str = "",
+):
     options_text = "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
 
     ts_text = f"The question timestamp is {timestamp_s:.1f} seconds.\n" if timestamp_s is not None else ""
+    order_text = ""
+    if frame_timestamps_s:
+        ts_preview = ", ".join(f"{t:.0f}s" for t in frame_timestamps_s)
+        order_text = (
+            f"There are {len(frame_timestamps_s)} frames in chronological order up to the question time "
+            f"(last frame = current view at ~{frame_timestamps_s[-1]:.0f}s). "
+            f"Frame timestamps: [{ts_preview}].\n"
+        )
+
+    if visual_first:
+        prior_block = (
+            f"DirectMe pose-anchored spatial memory (3D bearings projected into your current camera frame at t_q; verify against the frames):\n{prior_text}\n\n"
+            if (prior_text or "").strip()
+            else ""
+        )
+        if cot:
+            output_rule = (
+                "- Reason concisely (2-4 short sentences): trace the relevant frames/timestamps, "
+                "verify object positions/counts/turns visually, then eliminate wrong options.\n"
+                "- End your response with a single final line: Final Answer: X (where X is A, B, C, D, or E)."
+            )
+            ending = "Reasoning:"
+        else:
+            output_rule = (
+                "- There is exactly one best answer.\n"
+                "- Output ONLY a single uppercase letter (A, B, C, D, or E) with no explanation."
+            )
+            ending = "Answer:"
+        return (
+            "You are an egocentric spatial video QA assistant.\n"
+            "This is a multiple-choice question answering task based on visual frames in chronological order and pose-anchored 3D spatial memory.\n"
+            f"{ts_text}"
+            f"{order_text}\n"
+            "Rules:\n"
+            "- Rely on both the chronological visual frames and the pose-anchored spatial memory; when they clearly disagree on what is visible, trust the frames.\n"
+            "- Pay close attention to egocentric relations (left, right, front, behind, near, far) relative to the wearer's orientation in the final frame.\n"
+            "- Do not hallucinate unseen objects or actions.\n"
+            "- Use temporal reasoning to track motion, turns, and object appearances up to the final frame.\n"
+            f"{extra_rule + chr(10) if extra_rule else ''}"
+            f"{output_rule}\n\n"
+            f"{prior_block}"
+            f"Question:\n{question}\n\n"
+            f"Options:\n{options_text}\n\n"
+            f"{ending}"
+        )
 
     return (
         "You are answering a five-choice egocentric video question.\n"
         f"{ts_text}"
+        f"{order_text}"
         "You are given:\n"
         "1. Visual keyframes retrieved from the video.\n"
         "2. DirectMe spatial memory retrieved from the scene graph.\n\n"
@@ -982,6 +2068,39 @@ def main():
                         help="disable the original-frame fallback for sparse/empty keyframes")
     parser.add_argument("--input_fps_for_fallback", type=float, default=None,
                         help="fps used to map frame indices to timestamps for the fallback (default: --input_fps)")
+    parser.add_argument("--max_keyframes", type=int, default=32,
+                        help="maximum visual keyframes passed to the VLM per question")
+    parser.add_argument("--enhanced_retrieval", action="store_true",
+                        help="v0.7 retrieval: vocab+option+CLIP label matching, unblocked zero-retrieval fallback, chronological t_q-anchored hybrid frames, ego trajectory summary")
+    parser.add_argument("--temporal_backbone_ratio", type=float, default=0.50,
+                        help="fraction of --max_keyframes reserved for uniform temporal backbone over [0, t_q] under --enhanced_retrieval")
+    parser.add_argument("--semantic_label_sim", type=float, default=0.85,
+                        help="minimum CLIP text-to-label cosine similarity for semantic label fallback under --enhanced_retrieval (<=0 disables)")
+    parser.add_argument("--clean_prior", action="store_true",
+                        help="v0.8 de-poisoned visual-first prior: remove misleading 10m within-reach flags, suppress one-sided distance biases, compact counting hints")
+    parser.add_argument("--prior_first_prompt", action="store_true",
+                        help="ablation only: keep the v0.7 prior-first MC template while using --clean_prior prior content "
+                             "(isolates the template from the prior content)")
+    parser.add_argument("--typed_prior", action="store_true",
+                        help="ablation only, NOT part of the evaluated configuration: under --clean_prior, bearing/direction "
+                             "questions keep the v0.7 prior-first treatment. It looked better on the 521-question dev subset "
+                             "but was worse than plain v0.8 on 478 held-out questions (-1.98pp on the 303 bearing questions), "
+                             "so it is off by default")
+    parser.add_argument("--cot", action="store_true",
+                        help="allow concise greedy step-by-step reasoning before Final Answer: X (use with --max_new_tokens >= 256)")
+    parser.add_argument("--qct_specialist", action="store_true",
+                        help="ablation only, NOT part of the evaluated configuration: 3D-clustered counting specialist "
+                             "(36 frames @ 896 px, temporal peaks, 3D instance deduplication) on counting questions. "
+                             "It gained on the 461 counting questions it was tuned on but was level with the general "
+                             "path on 288 other counting questions (+0.7pp, not significant), so it is off by default")
+    parser.add_argument("--qct_visual_marks", action="store_true",
+                        help="draw numbered 3D-cluster bounding boxes (#1, #2, ...) on counting keyframes under --qct_specialist")
+    parser.add_argument("--qct_image_size", type=int, default=896,
+                        help="image longest-side resolution for counting questions under --qct_specialist")
+    parser.add_argument("--qct_max_keyframes", type=int, default=36,
+                        help="frame budget for counting questions under --qct_specialist")
+    parser.add_argument("--qct_cluster_radius", type=float, default=1.2,
+                        help="3D world-space merge radius (m) for counting instance clustering")
 
     parser.add_argument("--max_new_tokens", type=int, default=32)
     parser.add_argument("--max_image_size", type=int, default=512)
@@ -1076,8 +2195,21 @@ def main():
 
         dm.graph = graph
 
+        # Per-video CLIP feature caches so repeated queries on the same video
+        # encode each frame / label at most once.
+        video_img_cache: dict[str, torch.Tensor] = {}
+        video_lbl_cache: dict[str, torch.Tensor] = {}
+
         items = [
-            qa_to_item(qa, clip_model, clip_processor, clip_device)
+            qa_to_item(
+                qa,
+                clip_model,
+                clip_processor,
+                clip_device,
+                clip_top_k=args.max_keyframes,
+                image_feat_cache=video_img_cache,
+                label_feat_cache=video_lbl_cache,
+            )
             for qa in qa_items
         ]
 
@@ -1093,6 +2225,18 @@ def main():
             min_keyframes=args.min_keyframes,
             strict_causal=not args.no_strict_causal,
             soft_scoring=not args.no_soft_scoring,
+            enhanced_retrieval=args.enhanced_retrieval,
+            temporal_backbone_ratio=args.temporal_backbone_ratio,
+            semantic_label_sim=args.semantic_label_sim,
+            clean_prior=args.clean_prior,
+            prior_first_prompt=args.prior_first_prompt,
+            typed_prior=args.typed_prior,
+            cot=args.cot,
+            qct_specialist=args.qct_specialist,
+            qct_visual_marks=args.qct_visual_marks,
+            qct_image_size=args.qct_image_size,
+            qct_max_keyframes=args.qct_max_keyframes,
+            qct_cluster_radius=args.qct_cluster_radius,
         )
 
         qa_by_qid = {qa.qid: qa for qa in qa_items}

@@ -42,6 +42,11 @@ class FramePerception:
     depth: np.ndarray | None = None
     objects: list[ObjectObservation] = field(default_factory=list)
     scene_tag: str | None = None
+    # 3x3 mapping from image pixels (where ``bbox_xyxy`` / ``mask`` live) onto
+    # the depth-map pixel grid, set by backends that run depth on a down-scaled
+    # copy of the frame. ``None`` means depth and intrinsics are already in
+    # image pixels. See ``directme.geometry.unprojection``.
+    image_to_depth: np.ndarray | None = None
 
 
 @dataclass

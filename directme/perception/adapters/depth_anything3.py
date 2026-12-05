@@ -76,13 +76,19 @@ def _resolve_torch_device(device: str):
 
 @dataclass
 class DA3Output:
-    """Per-frame DA3 output."""
+    """Per-frame DA3 output.
+
+    ``depth`` and ``intrinsics`` are in DA3's *processed* pixel grid (the image
+    resized so that its long side is ``process_res``, each side a multiple of
+    14); ``image_to_depth`` maps original image pixels onto that grid.
+    """
 
     depth: np.ndarray                # (H, W) float32, metric meters
     confidence: np.ndarray | None    # (H, W) float32 in [0, 1]
     intrinsics: np.ndarray           # (3, 3)
     pose_local: SE3                  # T_local_from_camera (chunk-local frame)
     pose_confidence: float           # mean depth confidence as a proxy
+    image_to_depth: np.ndarray | None = None  # (3, 3) image pixels -> depth pixels
 
 
 class DepthAnything3Adapter:
@@ -157,7 +163,6 @@ class DepthAnything3Adapter:
 
         outputs: list[DA3Output] = []
         for i in range(depth.shape[0]):
-            
             pose_local = w2c_3x4_to_T_world_from_camera(extrinsics[i])
             mean_conf = float(conf[i].mean()) if conf is not None else 1.0
             outputs.append(
@@ -167,9 +172,29 @@ class DepthAnything3Adapter:
                     intrinsics=intrinsics[i],
                     pose_local=pose_local,
                     pose_confidence=mean_conf,
+                    image_to_depth=_image_to_depth(image_paths[i], depth[i].shape),
                 )
             )
         return outputs
+
+
+def _image_to_depth(image_path: str | Path, depth_shape: tuple[int, int]) -> np.ndarray | None:
+    """Pixel mapping from the input image to DA3's processed grid.
+
+    DA3 resizes the whole image (no crop), so this is a pure per-axis scale.
+    ``None`` if the image size cannot be read.
+    """
+    from PIL import Image
+
+    from directme.geometry.unprojection import resize_image_to_depth
+
+    try:
+        with Image.open(image_path) as im:
+            image_size = (int(im.size[0]), int(im.size[1]))
+    except Exception:
+        return None
+    h_d, w_d = (int(depth_shape[0]), int(depth_shape[1]))
+    return resize_image_to_depth(image_size, (w_d, h_d))
 
 
 import re

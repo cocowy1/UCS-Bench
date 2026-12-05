@@ -88,7 +88,8 @@ UCS-Bench/
 │   ├── run_real_pipeline.py     # End-to-end DirectMe pipeline
 │   ├── evaluate_ucsbench_vlm.py # DirectMe + VLM evaluation on UCS-Bench
 │   ├── run_vlm_pipeline.py      # VLM pipeline example
-│   └── visualize_graph.py       # Scene graph visualization
+│   ├── visualize_graph.py       # Static top-down map of a scene graph
+│   └── visualize_scene_report.py # Interactive HTML inspector + sanity checks
 ├── third_party/
 │   ├── Depth-Anything-3/        # Submodule
 │   ├── Scal3R/                  # Submodule, adapted fork
@@ -187,6 +188,8 @@ ckpts/
 │   └── yolov8s-worldv2.pt
 ├── scal3r/
 │   └── scal3r.pt
+├── clip/
+│   └── clip-vit-base-patch32/     # keyframe reranking on UCS-Bench
 └── depth_anything_3/
 ```
 
@@ -196,6 +199,7 @@ Typical checkpoints include:
 * Scal3R checkpoint for depth and camera pose estimation
 * YOLO-World weights for open-vocabulary object detection
 * SAM2 checkpoint for optional mask refinement
+* CLIP checkpoint (`clip-vit-base-patch32`) for keyframe reranking in the UCS-Bench evaluation
 
 Large files such as datasets, checkpoints, output videos, and experiment logs should not be committed to GitHub.
 
@@ -301,7 +305,7 @@ Before running it, please edit the script to match your local paths, GPU ID, vid
 
 ## Evaluating on UCS-Bench
 
-The evaluation script is:
+The public evaluation script is:
 
 ```text
 examples/evaluate_ucsbench_vlm.py
@@ -309,54 +313,85 @@ examples/evaluate_ucsbench_vlm.py
 
 It evaluates DirectMe + VLM on UCS-Bench by:
 
-1. loading pre-built scene graphs,
-2. retrieving relevant spatial context at each question timestamp,
-3. assembling a multiple-choice VLM prompt,
-4. calling a VLM backend,
-5. computing overall and per-dimension accuracy.
+1. loading the pre-built scene graphs (one video at a time),
+2. retrieving the relevant spatial context at each question timestamp, causally
+   (only observations at or before the question time),
+3. assembling a multiple-choice prompt from the spatial memory and a
+   chronological set of frames,
+4. calling a VLM backend (local Transformers or an OpenAI-compatible endpoint),
+5. computing overall and per-category accuracy.
 
-### 1. Build scene graphs for the videos
+Steps 2 and 3 are `prepare_question_evidence` in
+`directme/eval/eval_ucsbench.py`, the function the internal evaluator uses as
+well, so both entrypoints show the VLM the same prompt and the same frames.
 
-For each video, extract frames and build a scene graph:
+### 1. Scene graphs
+
+**Option A: use the released graphs (recommended).** Graphs for all 532 videos
+are in [`binbin2025/UCS-Bench-Graphs`](https://huggingface.co/datasets/binbin2025/UCS-Bench-Graphs).
+Use **v2**: v1 was built before a depth-sampling bug was fixed and scores
+lower with the same code (see [Reproduction status](#reproduction-status)).
 
 ```bash
-python examples/run_real_pipeline.py \
-  --frames data/UCS-Bench/videos/video_001/frames \
-  --out data/UCS-Bench/graphs/video_001 \
-  --classes "cup,phone,bottle,chair,table,sink,fridge,door,bag,book" \
-  --storage-backend json \
-  --device cuda
+huggingface-cli download binbin2025/UCS-Bench-Graphs \
+  ucsbench_scene_graphs_v2.tar.gz ucsbench_scene_graphs_v2.tar.gz.sha256 \
+  --repo-type dataset --local-dir data/UCS-Bench/graphs_release
+cd data/UCS-Bench/graphs_release
+sha256sum -c ucsbench_scene_graphs_v2.tar.gz.sha256
+tar -xzf ucsbench_scene_graphs_v2.tar.gz   # -> ucsbench_scene_graphs_v2/<uid>/scene_graph.json
 ```
 
-The expected graph output is typically:
+The dataset card documents the schema, the differences from v1 and the known
+limitations (no global alignment across chunks; partial coverage on
+pose-unstable clips).
+
+**Option B: build them from frames.** Extract 1-fps frames
+(`<frames-root>/<uid>/frame_XXXXXX.png`) and run the perception + mapping
+pipeline (Depth Anything 3, YOLO-World, SAM2, tracker). It needs
+`ckpts/yolo/yolov8m-worldv2.pt` and `ckpts/sam2/sam2.1_hiera_base_plus.pt`.
+
+```bash
+# one or a few videos (uids.txt: one video uid per line)
+python tools/build_missing_graphs.py \
+  --qa_dir data/UCS-Bench/MC_QAs_v20 --graph_root data/UCS-Bench/graphs \
+  --frames_root data/UCS-Bench/data_frames_1fps --uids_file uids.txt
+
+# all videos in parallel: several build processes per GPU, resumable, OOM-safe
+python tools/rebuild_graphs_driver.py plan   --graph_root data/UCS-Bench/graphs --uids_file uids.txt \
+  --frames_root data/UCS-Bench/data_frames_1fps --gpus 0,1,2,3
+python tools/rebuild_graphs_driver.py launch --graph_root data/UCS-Bench/graphs
+python tools/rebuild_graphs_driver.py status --graph_root data/UCS-Bench/graphs
+```
+
+The output is `<graph_root>/<uid>/directme_mapping_run/scene_graph.json`; the
+evaluators accept this layout and the released one. A camera-pose jump makes
+the pose validator drop a whole 300-frame chunk, so pose-unstable clips need a
+smaller `--perception_chunk_size` (the value used for each such clip is
+`chunk_size` in the release's `manifest_v2.json`).
+
+Depth backends run on a down-scaled copy of each frame (DA3: 504 px on the long side), so their depth maps and intrinsics live on a different pixel grid than the detector boxes. The backends carry that grid mapping (`FramePerception.image_to_depth`) through to the unprojection; the intrinsics actually used are persisted in `graph.metadata["geometry"]` so the scene-graph inspector can reproject every stored point exactly.
+
+### 2. Questions
+
+Either the UCS-Bench annotation directory (the input of the internal evaluator)
+or a JSONL file:
 
 ```text
-data/UCS-Bench/graphs/video_001/scene_graph.json
+--qa_dir data/UCS-Bench/MC_QAs_v20
+--questions data/UCS-Bench/questions.jsonl
 ```
 
-### 2. Evaluate with an OpenAI-compatible VLM endpoint
+Each JSONL line: `{"video_uid", "query_timestamp" (seconds), "question",
+"options" (list), "answer_idx", "dimension"}`.
 
-For example, if you are serving Qwen3-VL through vLLM:
+### 3. Evaluate
+
+With local Transformers:
 
 ```bash
 python examples/evaluate_ucsbench_vlm.py \
-  --questions data/UCS-Bench/questions.jsonl \
-  --graphs-dir data/UCS-Bench/graphs \
-  --frames-root data/UCS-Bench/data_frames_1fps \
-  --clip-model ckpts/clip-vit-base-patch32 \
-  --backend openai \
-  --model qwen3-vl-8b-instruct \
-  --base-url http://localhost:8000/v1 \
-  --api-key EMPTY \
-  --out results/directme_qwen3vl.json
-```
-
-### 3. Evaluate with local Transformers
-
-```bash
-python examples/evaluate_ucsbench_vlm.py \
-  --questions data/UCS-Bench/questions.jsonl \
-  --graphs-dir data/UCS-Bench/graphs \
+  --qa_dir data/UCS-Bench/MC_QAs_v20 \
+  --graphs-dir data/UCS-Bench/graphs_release/ucsbench_scene_graphs_v2 \
   --frames-root data/UCS-Bench/data_frames_1fps \
   --clip-model ckpts/clip-vit-base-patch32 \
   --backend transformers \
@@ -364,32 +399,91 @@ python examples/evaluate_ucsbench_vlm.py \
   --out results/directme_qwen3vl.json
 ```
 
-#### Reproduction notes (v0.6)
+With an OpenAI-compatible endpoint (for example vLLM serving Qwen3-VL), keep
+the first five lines and use:
 
-The public evaluation script is behaviourally aligned with the internal
-evaluator (`directme/eval/eval_ucsbench.py`):
+```bash
+  --backend openai \
+  --model qwen3-vl-8b-instruct \
+  --base-url http://localhost:8000/v1 \
+  --api-key EMPTY \
+  --out results/directme_qwen3vl.json
+```
 
-* **Causal retrieval at the question timestamp** — only nodes, observations,
-  positions, keyframes, and timeline entries recorded at or before the
-  question time are used (`--no-strict-causal` restores the legacy
-  existence-only filter).
-* **Soft scoring** — label/color mismatches down-weight a candidate instead
-  of hard-zeroing it, so question/detector vocabulary mismatches (e.g.
-  "couch" vs the Objects365 label "Couch") no longer produce zero retrieval;
-  every candidate additionally carries a reliability score
+A question takes a few seconds on a short clip and up to about half a minute
+on the longest ones; the full benchmark took about 8 hours on 4 GPUs.
+`--shard I/N` spreads the videos over N processes, `--resume` continues an
+interrupted run from its output file, and `--limit 20` is a smoke test.
+
+The internal evaluator gives the same answers:
+
+```bash
+python directme/eval/eval_ucsbench.py \
+  --qa_dir data/UCS-Bench/MC_QAs_v20 \
+  --perception_work_root data/UCS-Bench/graphs_release/ucsbench_scene_graphs_v2 \
+  --frames_root data/UCS-Bench/data_frames_1fps \
+  --enhanced_retrieval --clean_prior --max_keyframes 128 --temporal_backbone_ratio 0.65 \
+  --output results/directme_qwen3vl_internal.json
+```
+
+### Reproduction status
+
+UCS-Bench v20, 532 videos / 8,114 questions, Qwen3-VL-8B with greedy decoding.
+"Uniform128" is the baseline that samples 128 frames uniformly.
+
+| Configuration | Graphs | Questions | Accuracy |
+|---|---|---:|---:|
+| Uniform128 baseline, our run | – | 8,114 | 46.38% |
+| Uniform128, as reported in the paper | – | 8,114 | 45.96% |
+| DirectMe, first public version of this code, our rerun | v1 | 4,080 | 37.87% |
+| DirectMe, first public version of this code, our rerun | v2 | 8,114 | 40.77% |
+| DirectMe, this version (default flags) | v2 | 8,114 | **48.02%** |
+| DirectMe, as reported in the paper | – | 8,114 | 50.5% |
+
+With the v2 graphs and the default configuration, DirectMe is 1.64pp above
+Uniform128 on the same questions (McNemar p = 6e-4), and none of the
+per-category gaps reported in the issues remains (Position & Orientation
++2.6pp, Object Recall & Quantity Tracking +1.7pp, Trajectory & Movement
++1.3pp, Proximity & Reachability +0.5pp). Questions that retrieved no keyframe
+with the first version (19.7%) are now always answered with frames.
+
+The paper's 50.5% is **not reproduced**: the remaining 2.5pp gap is under
+investigation (issue #4). The paper's numbers were obtained with an earlier
+pipeline that let frames from after the question time into most timestamped
+questions; this version is strictly causal.
+
+**What the default configuration does.** Flags are off in the internal
+evaluator and on by default in the public script:
+
+* **Causal retrieval at the question timestamp**: only nodes, observations,
+  positions, keyframes and timeline entries recorded at or before the question
+  time are used (`--no-strict-causal` / `--no_strict_causal` restores the
+  legacy existence-only filter).
+* **Soft scoring**: label and colour mismatches down-weight a candidate instead
+  of hard-zeroing it, so question/detector vocabulary mismatches no longer
+  produce zero retrieval; every candidate carries a reliability score
   (`--no-soft-scoring` restores the legacy hard gates).
-* **32-frame CLIP rerank + original-frame fallback** — keyframes are
-  CLIP-scored against the question; when fewer than `--min-keyframes`
-  survive, CLIP-selected *original frames from before the question time*
-  fill the slot so the VLM always has visual evidence (`--no-frame-fallback`
-  disables this).
-* **Portable keyframe paths** — graphs may store keyframe paths relative to
-  the frames root (`<uid>/frame_XXXXXX.png`); pass `--frames-root`
+* **Enhanced retrieval** (`--enhanced_retrieval`): node matching is aware of
+  the question's vocabulary and of the option texts, and a CLIP text-to-label
+  fallback runs when lexical matching finds no positive node.
+* **Hybrid frame set**: up to 128 frames per question (`--max_keyframes`),
+  combined from recent anchors up to the question time, a uniform temporal
+  backbone over the clip so far (`--temporal_backbone_ratio`) and
+  CLIP-reranked keyframes of the matched nodes, in chronological order. When
+  the graph has no positive match, CLIP-selected frames from before the
+  question time fill the budget, so the VLM always sees visual evidence.
+* **Clean prior** (`--clean_prior`): the prior text no longer emits "within
+  reach" flags derived from a 10 m radius or one-sided distance comparisons,
+  and the prompt asks the VLM to verify the spatial memory against the frames
+  ("visual-first" template).
+* **Portable keyframe paths**: graphs may store keyframe paths relative to the
+  frames root (`<uid>/frame_XXXXXX.png`); pass `--frames-root`
   (`--frames_root` for the internal evaluator) and paths are re-located
-  automatically, so graphs built on another machine keep working.
-* The prompt describes the scene graph as auxiliary evidence produced by an
-  automatic perception/tracking pipeline that may contain detection,
-  tracking, or localization noise, to be verified against the raw frames.
+  automatically.
+
+The behaviour of the first version (32 CLIP-reranked graph keyframes with an
+original-frame fallback, prior-first prompt) is
+`--no-enhanced-retrieval --no-clean-prior --max-keyframes 32`.
 
 ### 4. VLM baselines (uniform / stream frame sampling)
 
@@ -421,6 +515,21 @@ results/
 ```
 
 `scene_graph.json` stores the spatial memory built from the video. `last_query.json` stores the most recent retrieved objects and egocentric spatial relations for debugging.
+
+## Inspecting a Scene Graph
+
+To check whether a built scene graph is reasonable, generate an interactive report next to it:
+
+```bash
+python examples/visualize_scene_report.py \
+  --graph data/UCS-Bench/graphs/video_001/scene_graph.json \
+  --frames-root data/UCS-Bench/data_frames_1fps \
+  --out vis_output/video_001
+```
+
+This writes a self-contained `scene_graph_report.html` (no server needed) and an `overview.png`. The HTML has four panels: **Map** (top-down XZ canvas with the ego trajectory, camera FOV wedge, object nodes, time scrubbing, pan/zoom), **Labels** (keyframe crops grouped by semantic label), **Frames** (every keyframe with its detection boxes and an overlay of where the stored `p_cam` reprojects) and **Checks** (automatic sanity checks such as intrinsics / pixel-coordinate consistency, node fragmentation, observation spread and trajectory jumps; offending nodes are one click away).
+
+For a whole directory of graphs, `--graphs-dir <dir>` runs the image-free checks for every `<scene>/scene_graph.json` and writes `summary.csv` plus a sortable `index.html` with one thumbnail per scene (`--workers N` parallelises it).
 
 ## Third-Party Libraries
 
