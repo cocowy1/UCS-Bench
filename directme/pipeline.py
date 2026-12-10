@@ -60,6 +60,22 @@ class QwenVLGenerator(LocalVLMGenerator):
     max_image_size: int = 512
     _model: Any = field(default=None, init=False, repr=False)
     _processor: Any = field(default=None, init=False, repr=False)
+    # Set once a model is loaded and A..E confirmed single tokens; see
+    # _letter_token_ids(). Enables answer_multimodal(return_letter_scores=True).
+    supports_letter_scores: bool = field(default=False, init=False)
+
+    def _letter_token_ids(self) -> list[int] | None:
+        """Vocab ids of the single tokens 'A'..'E', or None if any is multi-token."""
+        if getattr(self, "_letter_ids_cache", "unset") == "unset":
+            tok = getattr(self._processor, "tokenizer", None)
+            ids = None
+            if tok is not None:
+                per_letter = [tok.encode(L, add_special_tokens=False) for L in "ABCDE"]
+                if all(len(x) == 1 for x in per_letter):
+                    ids = [x[0] for x in per_letter]
+            self._letter_ids_cache = ids
+            self.supports_letter_scores = ids is not None
+        return self._letter_ids_cache
 
     def __post_init__(self) -> None:
         self._load()
@@ -91,7 +107,13 @@ class QwenVLGenerator(LocalVLMGenerator):
         text: str,
         images: list,
         max_image_size: int | None = None,
-    ) -> str:
+        return_letter_scores: bool = False,
+    ) -> str | tuple[str, dict[str, float] | None]:
+        """Greedy answer. With ``return_letter_scores`` also return the first
+        generation step's logits for the option letters 'A'..'E' (used for
+        letter-position debiasing of counting questions); the dict is None when
+        the tokenizer cannot address every letter as a single token.
+        """
         import torch
 
         limit = int(max_image_size) if max_image_size is not None else self.max_image_size
@@ -115,21 +137,42 @@ class QwenVLGenerator(LocalVLMGenerator):
             return_dict=True,
         )
         inputs = inputs.to(_infer_model_device(self._model))
-                   
+
+        letter_ids = self._letter_token_ids() if return_letter_scores else None
+        want_scores = return_letter_scores and letter_ids is not None
+
         with torch.no_grad():
-            generated_ids = self._model.generate(
-                **inputs,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-            )
+            if want_scores:
+                out = self._model.generate(
+                    **inputs,
+                    max_new_tokens=self.max_new_tokens,
+                    do_sample=False,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                )
+                generated_ids = out.sequences
+            else:
+                generated_ids = self._model.generate(
+                    **inputs,
+                    max_new_tokens=self.max_new_tokens,
+                    do_sample=False,
+                )
 
         trimmed = [
             out_ids[len(in_ids):]
             for in_ids, out_ids in zip(inputs["input_ids"], generated_ids)
         ]
-        return self._processor.batch_decode(
+        text_out = self._processor.batch_decode(
             trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )[0]
+
+        if return_letter_scores:
+            scores = None
+            if want_scores:
+                first_step = out.scores[0][0].float().tolist()
+                scores = {L: float(first_step[tid]) for L, tid in zip("ABCDE", letter_ids)}
+            return text_out, scores
+        return text_out
 
 
 # ---------------------------------------------------------------------------

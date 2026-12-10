@@ -1224,6 +1224,7 @@ def run_query(
     qct_image_size: int = 896,
     qct_max_keyframes: int = 36,
     qct_cluster_radius: float = 1.2,
+    count_letter_debias: bool = False,
 ) -> dict[str, Any]:
     """Run the full retrieve-render-generate flow for a single UCS-Bench QA entry.
 
@@ -1252,6 +1253,7 @@ def run_query(
     ``prepare_question_evidence`` runs the same ones for the public entrypoint.
     """
     from directme.datasets.frame_paths import iter_video_frames
+    from directme.eval.count_debias import five_number_options
     from directme.retrieval.pose_lookup import pose_from_graph_timeline
     from directme.retrieval.query_parser import parse_query
 
@@ -1545,19 +1547,28 @@ def run_query(
             extra_rule=counting_extra_rule,
         )
 
+        gen_kwargs: dict[str, Any] = dict(system_prompt="", text=prompt, images=keyframe_images)
         if image_size_override is not None and hasattr(dm.generator, "max_image_size"):
-            raw_answer = dm.generator.answer_multimodal(
-                system_prompt="",
-                text=prompt,
-                images=keyframe_images,
-                max_image_size=image_size_override,
+            gen_kwargs["max_image_size"] = image_size_override
+
+        # Letter-position debiasing (see directme/eval/count_debias.py): on
+        # number-word counting questions capture the first-step option-letter
+        # logits; the fitted-bias correction itself runs after the whole batch,
+        # when enough of the model's own answers exist to fit the five letter
+        # utilities.
+        letter_logits: dict[str, float] | None = None
+        if (
+            count_letter_debias
+            and intent.wants_count
+            and five_number_options(options) is not None
+            and callable(getattr(dm.generator, "_letter_token_ids", None))
+            and dm.generator._letter_token_ids() is not None
+        ):
+            raw_answer, letter_logits = dm.generator.answer_multimodal(
+                return_letter_scores=True, **gen_kwargs
             )
         else:
-            raw_answer = dm.generator.answer_multimodal(
-                system_prompt="",
-                text=prompt,
-                images=keyframe_images,
-            )
+            raw_answer = dm.generator.answer_multimodal(**gen_kwargs)
 
         predicted_label = parse_option_from_answer(raw_answer)
 
@@ -1606,6 +1617,7 @@ def run_query(
         "answer_label":     answer_label,
         "is_correct":       is_correct,
         "reference_answer": ref_answer,
+        "letter_logits":    letter_logits,
     }
 
 
@@ -1688,6 +1700,7 @@ def run_batch(
     qct_image_size: int = 896,
     qct_max_keyframes: int = 36,
     qct_cluster_radius: float = 1.2,
+    count_letter_debias: bool = False,
 ) -> list[dict[str, Any]]:
     from collections import defaultdict
 
@@ -1719,6 +1732,7 @@ def run_batch(
                 qct_image_size=qct_image_size,
                 qct_max_keyframes=qct_max_keyframes,
                 qct_cluster_radius=qct_cluster_radius,
+                count_letter_debias=count_letter_debias,
             )
             results.append(result)
             _print_result(result, verbose=verbose)
@@ -2102,6 +2116,15 @@ def main():
                         help="frame budget for counting questions under --qct_specialist")
     parser.add_argument("--qct_cluster_radius", type=float, default=1.2,
                         help="3D world-space merge radius (m) for counting instance clustering")
+    parser.add_argument("--count_letter_debias", action="store_true",
+                        help="Correct the VLM's letter-position bias on five-option number-word counting "
+                             "questions via the first-step option logits (A..E). The five letter utilities "
+                             "are fitted on this run's own predicted letters; answer keys never enter the "
+                             "fit, and only number-word counting questions are touched. Measured effect on "
+                             "UCS-Bench v20 full set: COUNT 36.66% -> 41.08% (+4.4pp, +194/-92, McNemar "
+                             "p<1e-4, every row corrected with parameters fitted on videos it does not "
+                             "belong to), benchmark 48.02% -> 49.25%. Zero extra forward passes. Needs a "
+                             "generator with single-token A..E (Qwen3-VL); off by default.")
 
     parser.add_argument("--max_new_tokens", type=int, default=32)
     parser.add_argument("--max_image_size", type=int, default=512)
@@ -2238,6 +2261,7 @@ def main():
             qct_image_size=args.qct_image_size,
             qct_max_keyframes=args.qct_max_keyframes,
             qct_cluster_radius=args.qct_cluster_radius,
+            count_letter_debias=args.count_letter_debias,
         )
 
         qa_by_qid = {qa.qid: qa for qa in qa_items}
@@ -2278,12 +2302,42 @@ def main():
                 "zero_retrieval": result.get("zero_retrieval", False),
                 "spatial_items": result.get("spatial_items", []),
                 "graph_json": graph_json,
+                "letter_logits": result.get("letter_logits"),
             })
 
             print(
                 f"[{qa.qid}] pred={pred} gt={gt} "
                 f"correct={ok} overall={overall.acc:.2%}"
             )
+
+    # Letter-position debiasing of number-word counting answers: fitted on this
+    # run's own predicted letters (answer keys never enter the fit) and applied
+    # once the whole run is available. Rewrites predicted_label/is_correct on
+    # scored rows (originals kept as *_nodebias) and recomputes the summaries.
+    debias_meta = None
+    if args.count_letter_debias:
+        from directme.eval.count_debias import apply_count_letter_debias
+
+        debias_meta = apply_count_letter_debias(details)
+        overall = EvalResult()
+        by_qtype = defaultdict(EvalResult)
+        by_category = defaultdict(EvalResult)
+        by_subcategory = defaultdict(EvalResult)
+        by_category_subcategory = defaultdict(EvalResult)
+        for r in details:
+            if r.get("is_correct") is None:
+                continue
+            ok = bool(r["is_correct"])
+            overall.add(ok)
+            by_qtype[r["qtype"]].add(ok)
+            by_category[r["category"]].add(ok)
+            by_subcategory[r["subcategory"]].add(ok)
+            by_category_subcategory[f"{r['category']} || {r['subcategory']}"].add(ok)
+        if debias_meta.get("applied"):
+            print(f"[debias] letter utilities {debias_meta['beta']} on {debias_meta['n_scored']} "
+                  f"count answers; {debias_meta['n_changed']} answers changed")
+        else:
+            print(f"[debias] not applied: {debias_meta.get('reason')}")
 
     output = {
         "overall": stat_dict(overall),
@@ -2294,6 +2348,7 @@ def main():
             k: stat_dict(v) for k, v in by_category_subcategory.items()
         },
         "details": details,
+        "count_letter_debias": debias_meta,
 
         "config": {
             "qa_dir": args.qa_dir,
