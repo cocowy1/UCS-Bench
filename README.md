@@ -20,6 +20,10 @@ This repository contains **DirectMe**, a spatial-memory-based video understandin
 
 ## News
 
+* **One-command reproduction:** `bash reproduce_ucsbench.sh --smoke` verifies the
+  full evaluation stack in minutes; drop `--smoke` for the 532-video benchmark
+  — 49.21% with the default configuration including count-letter debias
+  (see [Evaluating on UCS-Bench](#1-one-command-reproduction)).
 * **Dataset released:** [cocowy1/UCS-Bench on Hugging Face](https://huggingface.co/datasets/cocowy1/UCS-Bench)
 * **Paper page:** [ICML 2026 poster](https://icml.cc/virtual/2026/poster/63682)
 * **Code released:** DirectMe pipeline, evaluation scripts, third-party perception adapters, and demo videos.
@@ -95,6 +99,7 @@ UCS-Bench/
 │   ├── Scal3R/                  # Submodule, adapted fork
 │   └── sam2/                    # Submodule
 ├── video/                       # Demo videos
+├── reproduce_ucsbench.sh        # One-command UCS-Bench reproduction
 ├── pyproject.toml
 ├── requirements.txt
 └── README.md
@@ -325,7 +330,54 @@ Steps 2 and 3 are `prepare_question_evidence` in
 `directme/eval/eval_ucsbench.py`, the function the internal evaluator uses as
 well, so both entrypoints show the VLM the same prompt and the same frames.
 
-### 1. Scene graphs
+### 1. One-command reproduction
+
+[`reproduce_ucsbench.sh`](reproduce_ucsbench.sh) runs the whole evaluation with
+the reported configuration. It downloads the questions, the **v2** scene graphs
+(checksum-verified) and the CLIP checkpoint itself, extracts 1-fps frames from
+the dataset videos where needed, and prints the exact evaluator command before
+running it. Prerequisites: the [Installation](#installation) steps, `ffmpeg`,
+and `pip install -U huggingface_hub`.
+
+```bash
+# end-to-end check on 5 small videos (~50 questions); minutes on one GPU
+bash reproduce_ucsbench.sh --smoke
+
+# full benchmark: 532 videos / 8,114 questions
+bash reproduce_ucsbench.sh
+```
+
+The smoke run needs ~15 MB of video plus the graphs tarball (1.1 GB). The full
+run needs the 1-fps frame dump of all videos (~1.5 TB unpacked); the script
+never downloads the ~200 GB video set unless you explicitly pass
+`--download-videos`. Existing artifacts are used as-is:
+
+```bash
+bash reproduce_ucsbench.sh --frames-root /path/to/data_frames_1fps   # existing dump
+bash reproduce_ucsbench.sh --videos-root /path/to/videos             # extract from videos
+```
+
+The configuration it launches is the default one of
+[`examples/evaluate_ucsbench_vlm.py`](examples/evaluate_ucsbench_vlm.py):
+enhanced retrieval, clean prior, the 128-frame hybrid set, strict causal
+retrieval and the count-letter debias — the 49.21% row of the
+[reproduction table](#reproduction-status) (48.02% with
+`--no-count-letter-debias`). Further flags:
+`--backend openai --base-url http://localhost:8000/v1` evaluates against a
+vLLM server instead of a local Transformers copy (the count-letter debias is
+then disabled automatically — an API endpoint does not expose option logits);
+`--shard I/N` and `--resume`
+parallelise over several GPUs (the full run takes about 8 hours on 4 GPUs);
+`--limit N`, `--out FILE` and `--dry-run` are self-explanatory;
+`bash reproduce_ucsbench.sh --help` lists everything.
+
+If your number lands far from the table below, check the two classic pitfalls
+before opening an issue: **v1 graphs instead of v2** (v1 predates a
+depth-sampling bug fix and scores several points lower), and the **legacy
+flag set** (`--no-enhanced-retrieval --no-clean-prior --max-keyframes 32`,
+worth about 7 pp on the same graphs).
+
+### 2. Scene graphs
 
 **Option A: use the released graphs (recommended).** Graphs for all 532 videos
 are in [`binbin2025/UCS-Bench-Graphs`](https://huggingface.co/datasets/binbin2025/UCS-Bench-Graphs).
@@ -371,7 +423,7 @@ smaller `--perception_chunk_size` (the value used for each such clip is
 
 Depth backends run on a down-scaled copy of each frame (DA3: 504 px on the long side), so their depth maps and intrinsics live on a different pixel grid than the detector boxes. The backends carry that grid mapping (`FramePerception.image_to_depth`) through to the unprojection; the intrinsics actually used are persisted in `graph.metadata["geometry"]` so the scene-graph inspector can reproject every stored point exactly.
 
-### 2. Questions
+### 3. Questions
 
 Either the UCS-Bench annotation directory (the input of the internal evaluator)
 or a JSONL file:
@@ -384,7 +436,7 @@ or a JSONL file:
 Each JSONL line: `{"video_uid", "query_timestamp" (seconds), "question",
 "options" (list), "answer_idx", "dimension"}`.
 
-### 3. Evaluate
+### 4. Evaluate
 
 With local Transformers:
 
@@ -423,6 +475,7 @@ python directme/eval/eval_ucsbench.py \
   --perception_work_root data/UCS-Bench/graphs_release/ucsbench_scene_graphs_v2 \
   --frames_root data/UCS-Bench/data_frames_1fps \
   --enhanced_retrieval --clean_prior --max_keyframes 128 --temporal_backbone_ratio 0.65 \
+  --count_letter_debias \
   --output results/directme_qwen3vl_internal.json
 ```
 
@@ -437,7 +490,8 @@ UCS-Bench v20, 532 videos / 8,114 questions, Qwen3-VL-8B with greedy decoding.
 | Uniform128, as reported in the paper | – | 8,114 | 45.96% |
 | DirectMe, first public version of this code, our rerun | v1 | 4,080 | 37.87% |
 | DirectMe, first public version of this code, our rerun | v2 | 8,114 | 40.77% |
-| DirectMe, this version (default flags) | v2 | 8,114 | **48.02%** |
+| DirectMe, this version (default flags) | v2 | 8,114 | 48.02% |
+| DirectMe, this version (default flags + count-letter debias) | v2 | 8,114 | **49.21%** |
 | DirectMe, as reported in the paper | – | 8,114 | 50.5% |
 
 With the v2 graphs and the default configuration, DirectMe is 1.64pp above
@@ -447,10 +501,26 @@ per-category gaps reported in the issues remains (Position & Orientation
 +1.3pp, Proximity & Reachability +0.5pp). Questions that retrieved no keyframe
 with the first version (19.7%) are now always answered with frames.
 
-The paper's 50.5% is **not reproduced**: the remaining 2.5pp gap is under
-investigation (issue #4). The paper's numbers were obtained with an earlier
-pipeline that let frames from after the question time into most timestamped
-questions; this version is strictly causal.
+**Count-letter debias** (the bold row; on by default in the public script and
+in `reproduce_ucsbench.sh`): on five-option number-word counting questions the
+options are textually near-identical and the VLM answers largely by letter
+position, although the answer keys are position-uniform by construction. The
+run captures the first generation step's option-letter logits and subtracts
+letter utilities fitted to the model's **own predicted letters** — answer keys
+never enter the fit — before the argmax (COUNT 36.66% → 40.87%, benchmark
+48.02% → 49.21%; fitting on disjoint videos only gives the same gain, so it is
+not overfitting). It needs the local Transformers backend; an OpenAI-compatible
+endpoint does not expose option logits.
+
+The paper's 50.5% is **not reproduced**: the remaining ~1.3pp gap (against
+49.21%) is under
+investigation (issue #4). The stricter causality of this version is not the
+cause: rerunning the full set with frames from after the question time allowed
+(`--no_strict_causal`) gives 47.51% against 47.99% for the default run on the
+same 7,903 questions. The paper-period baseline file we could find (45.96%)
+was run on an earlier question set of 7,404 questions, 4,499 of which are in
+v20, so the paper's two numbers may not be on the same questions as this
+table.
 
 **What the default configuration does.** Flags are off in the internal
 evaluator and on by default in the public script:
@@ -476,6 +546,9 @@ evaluator and on by default in the public script:
   reach" flags derived from a 10 m radius or one-sided distance comparisons,
   and the prompt asks the VLM to verify the spatial memory against the frames
   ("visual-first" template).
+* **Count-letter debias** (`--count_letter_debias`): the letter-position
+  correction for number-word counting questions described above
+  (`--no-count-letter-debias` in the public script disables it).
 * **Portable keyframe paths**: graphs may store keyframe paths relative to the
   frames root (`<uid>/frame_XXXXXX.png`); pass `--frames-root`
   (`--frames_root` for the internal evaluator) and paths are re-located
@@ -483,9 +556,37 @@ evaluator and on by default in the public script:
 
 The behaviour of the first version (32 CLIP-reranked graph keyframes with an
 original-frame fallback, prior-first prompt) is
-`--no-enhanced-retrieval --no-clean-prior --max-keyframes 32`.
+`--no-enhanced-retrieval --no-clean-prior --max-keyframes 32
+--no-count-letter-debias`.
 
-### 4. VLM baselines (uniform / stream frame sampling)
+### Tested environment
+
+The reproduction numbers above were obtained on a single machine:
+
+| Component | Version |
+|---|---|
+| GPU | 4× NVIDIA A100-SXM4-80GB |
+| NVIDIA driver | 535.216.01 |
+| OS | Ubuntu 20.04.6 LTS (kernel 5.15.0-139-generic) |
+| CUDA (PyTorch build) | 12.1 |
+
+We used two conda environments, both Python 3.10 with PyTorch 2.5.1+cu121
+and torchvision 0.20.1:
+
+* **Scene-graph building** (Depth Anything 3, YOLO-World, SAM2, mapping):
+  ultralytics 8.4.46, transformers 5.9.0, numpy 1.26.4, opencv-python
+  4.11.0.86, with `directme`, `depth-anything-3` and `sam2` installed from
+  the local repository / submodules (`pip install -e`).
+* **VLM evaluation** (Qwen3-VL-8B via Transformers, CLIP reranking):
+  transformers 4.57.5, accelerate 1.12.0, qwen-vl-utils 0.0.14. Environment
+  exports for the VLM runs are in
+  [`directme/eval/baselines/envs/`](directme/eval/baselines/envs/).
+
+For scale: the v2 graphs cover 633,568 frames, and the full build ran for
+about four days on the four GPUs above (four lanes per GPU via
+`rebuild_graphs_driver.py`); the 8,114-question evaluation took about 8 hours.
+
+### 5. VLM baselines (uniform / stream frame sampling)
 
 The baseline rows (Qwen2.5-VL / Qwen3-VL / InternVL3 / InternVL3.5 /
 Cambrian-S / VG-LLM with uniformly sampled or most-recent K=64 frames, plus

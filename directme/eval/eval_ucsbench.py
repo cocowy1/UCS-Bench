@@ -496,6 +496,21 @@ def _is_distance_comparison_question(question: str) -> bool:
     return bool(re.search(r"\b(closer|farther|further|nearest|farthest|distance between)\b", q))
 
 
+def _is_relative_position_question(question: str) -> bool:
+    """Object-to-object relative position ("Where is X relative to the Y?")."""
+    q = (question or "").lower()
+    return bool(re.search(
+        r"\b(relative to (the|my|a|an)|next to|beside|between the|left of|right of|in front of the|behind the)\b", q))
+
+
+def _is_order_question(question: str) -> bool:
+    """Ordering of past events/landmarks ("Which did I pass first?")."""
+    q = (question or "").lower()
+    return bool(re.search(
+        r"\b(which .{0,40}(first|before|after)|did (i|you) (pass|see|walk|visit|reach) .{0,40}(first|before|after)|"
+        r"what order|in what sequence|first .{0,30} then)\b", q))
+
+
 def _strip_reach_clause(nl: str) -> str:
     """Remove misleading '(within reach)' / '(out of reach)' suffixes from natural_language."""
     return re.sub(r"\s*\((?:within|out of) reach\)\s*", "", str(nl or "")).strip()
@@ -525,6 +540,22 @@ def _is_bearing_question(question: str) -> bool:
     return bool(_BEARING_QUESTION.search(question or ""))
 
 
+def _is_past_event_question(question: str) -> bool:
+    """A question about a past moment ("Where was X when I ...?"), not the current state.
+
+    The t_q-projected bearing matches the answer key on only 19-25% of these
+    questions versus 40% for current-state ones, so the prior for them should
+    carry observation-time bearings (see retrieve_spatial_context's history).
+    """
+    q = f" {str(question).lower()} "
+    patterns = (
+        " when i ", " while i ", " after i ", " before i ", " did i ", " was i ", " were i ",
+        " last time", " earlier", " previously", " went ", " turned ", " came back", " returned",
+        " did you ", " were you ", " when you ", " while you ",
+    )
+    return any(p in q for p in patterns)
+
+
 def build_directme_prior_text(
     spatial_items: list[dict],
     max_items: int = 12,
@@ -534,7 +565,73 @@ def build_directme_prior_text(
     question: str = "",
     wants_count: bool = False,
     ego_summary: str = "",
+    temporal_history: bool = False,
+    object_relations: bool = False,
+    discovery_order: bool = False,
+    node_ids: bool = False,
 ) -> str:
+    def _relations_section() -> str | None:
+        """P4: object-to-object distances from the graph's co-observation edges."""
+        if not object_relations or wants_count:
+            return None
+        if not (_is_relative_position_question(question) or _is_distance_comparison_question(question)):
+            return None
+        rels = None
+        for it in spatial_items:
+            rels = it.get("graph_relations")
+            if rels:
+                break
+        if not rels:
+            return None
+        lines = [f"{i}. {a} — {b}: ~{d:.1f} m apart" for i, (a, b, d) in enumerate(rels[:6], 1)]
+        return ("Relations between the matched objects, from scene-graph edges measured where the "
+                "objects were observed together (verify in the frames):\n" + "\n".join(lines))
+
+    def _order_section() -> str | None:
+        """P5: when each matched landmark class was first seen, as an order line."""
+        if not discovery_order:
+            return None
+        if not _is_order_question(question):
+            return None
+        first: dict[str, float] = {}
+        for it in spatial_items:
+            if it.get("match_type") == "fallback" or it.get("first_seen_s") is None:
+                continue
+            lbl = str(it.get("label") or "object")
+            t = float(it["first_seen_s"])
+            if lbl not in first or t < first[lbl]:
+                first[lbl] = t
+        if len(first) < 2:
+            return None
+        ordered = sorted(first.items(), key=lambda kv: kv[1])[:8]
+        chain = " -> ".join(f"{lbl} ({t:.0f}s)" for lbl, t in ordered)
+        return ("Discovery order of the matched landmarks up to the question time (when each was "
+                "first seen; distances between them may have changed since):\n" + chain)
+
+    def _history_section() -> str | None:
+        """P0: observation-time bearings for past-moment questions."""
+        if not (temporal_history and _is_past_event_question(question)):
+            return None
+        items = [it for it in spatial_items if it.get("match_type") != "fallback"] or list(spatial_items)
+        hist_lines = []
+        seen_labels: set[str] = set()
+        for it in items:
+            lbl = str(it.get("label") or "object")
+            if lbl in seen_labels:
+                continue
+            h = it.get("label_history") or []
+            if h:
+                seen_labels.add(lbl)
+                chain = " -> ".join(f"{t}s {rel} (~{d}m)" for t, rel, d in h)
+                hist_lines.append(f"{len(hist_lines) + 1}. {lbl}: {chain}")
+            if len(hist_lines) >= 6:
+                break
+        if not hist_lines:
+            return None
+        return ("Position history of matched objects at their observation times "
+                "(for questions about a past moment, use the entry closest to that "
+                "moment, not the current position):\n" + "\n".join(hist_lines))
+
     sections: list[str] = []
     if (enhanced or clean_prior) and ego_summary:
         sections.append(ego_summary)
@@ -597,8 +694,18 @@ def build_directme_prior_text(
                     )
                 sections.append("\n".join(lines))
         elif reliable_pos:
-            lines = ["Egocentric spatial memory relative to current camera orientation at t_q:"]
-            for i, it in enumerate(reliable_pos[:12], 1):
+            ordered_pos = reliable_pos
+            header = "Egocentric spatial memory relative to current camera orientation at t_q:"
+            if node_ids:
+                # P6: node ids are assigned in first-detection order (verified
+                # 100% concordant with first-seen times), so listing the items
+                # sorted by id makes discovery order readable to any question
+                # that needs it — without a lexical gate.
+                ordered_pos = sorted(reliable_pos, key=lambda it: float(it.get("first_seen_s") or 1e18))
+                header += (" Items are listed in first-seen order; entity ids increase with first "
+                           "detection time (a lower id = seen earlier).")
+            lines = [header]
+            for i, it in enumerate(ordered_pos[:12], 1):
                 color = it.get("color")
                 color_txt = f" [{color}]" if color and color != "unknown" else ""
                 seen_txt = ""
@@ -606,10 +713,23 @@ def build_directme_prior_text(
                     seen_txt = f", seen {it['first_seen_s']:.0f}-{it['last_seen_s']:.0f}s ({it.get('obs_count', 1)} obs)"
                 nl = _strip_reach_clause(it.get("natural_language", ""))
                 reach_note = " — judge arm's-reach directly from the final visual frames" if is_reach else ""
+                id_txt = ""
+                if node_ids and it.get("node_id"):
+                    t0 = it.get("first_seen_s")
+                    id_txt = f"[{it['node_id']}" + (f" @{t0:.0f}s" if t0 is not None else "") + "] "
                 lines.append(
-                    f"{i}. {it.get('label')}{color_txt}: {nl} (relation={it.get('relation')}{seen_txt}){reach_note}"
+                    f"{i}. {id_txt}{it.get('label')}{color_txt}: {nl} (relation={it.get('relation')}{seen_txt}){reach_note}"
                 )
             sections.append("\n".join(lines))
+            rels = _relations_section()
+            if rels:
+                sections.append(rels)
+            order = _order_section()
+            if order:
+                sections.append(order)
+            hist = _history_section()
+            if hist:
+                sections.append(hist)
         else:
             # No direct object match: keep up to 4 persistent nearby landmarks
             # for camera-orientation context (without misleading within-reach flags).
@@ -646,7 +766,12 @@ def build_directme_prior_text(
             else:
                 ordered = pos
                 cap = min(max_items, 16)
+                if node_ids:
+                    # P6: first-seen ordering with entity ids (see clean branch).
+                    ordered = sorted(pos, key=lambda it: float(it.get("first_seen_s") or 1e18))
             lines = []
+            if node_ids and not wants_count:
+                lines.append("(items in first-seen order; entity ids increase with first detection time)")
             for i, it in enumerate(ordered[:cap], 1):
                 color = it.get("color")
                 color_txt = f", color={color}" if color and color != "unknown" else ""
@@ -660,8 +785,12 @@ def build_directme_prior_text(
                     tag = " [option match]"
                 elif it.get("match_type") == "semantic_match":
                     tag = " [semantic match]"
+                id_txt = ""
+                if node_ids and it.get("node_id"):
+                    t0 = it.get("first_seen_s")
+                    id_txt = f"node={it['node_id']}" + (f" (first @{t0:.0f}s), " if t0 is not None else ", ")
                 lines.append(
-                    f"{i}. object={it.get('label')}{color_txt}, "
+                    f"{i}. {id_txt}object={it.get('label')}{color_txt}, "
                     f"relation={it.get('relation')}, "
                     f"distance={it.get('distance_m'):.2f}m, "
                     f"reachable={it.get('reachable')}"
@@ -686,6 +815,15 @@ def build_directme_prior_text(
                 sections.append("\n".join(lines))
             elif not sections:
                 sections.append("No direct target object match in the scene graph; rely on the chronological video frames.")
+        rels = _relations_section()
+        if rels:
+            sections.append(rels)
+        order = _order_section()
+        if order:
+            sections.append(order)
+        hist = _history_section()
+        if hist:
+            sections.append(hist)
         return "\n".join(sections)
 
     if not spatial_items:
@@ -812,6 +950,8 @@ def retrieve_spatial_context(
     clip_processor=None,
     clip_device: str = "cuda",
     label_feat_cache: dict | None = None,
+    temporal_history: bool = False,
+    object_relations: bool = False,
 ):
     """Retrieve the subgraph for one question and render it as egocentric items.
 
@@ -894,6 +1034,69 @@ def retrieve_spatial_context(
                 "keyframes":        it.keyframes or it.node.keyframes,
             }
         )
+
+    # P0 temporal history: the class's bearing at up to 4 of its observation
+    # times, aggregated over every retrieved track of that label (tracking
+    # fragments one physical object into many 1-observation nodes, so a
+    # per-node history would almost never have two points). Bearings come from
+    # the per-observation p_cam, which is stored in that observation's own
+    # camera frame. The t_q-projected bearing matches the answer key on only
+    # 19-25% of past-moment questions (40% for current-state ones), so those
+    # questions need the observation-time bearings instead.
+    if temporal_history:
+        from directme.retrieval.egocentric import classify_egocentric_relation
+
+        by_label: dict[str, list[tuple[float, Any]]] = {}
+        for it in ctx.items:
+            lbl = str(it.node.semantic_label or "object")
+            for o in it.node.observations:
+                if (not strict_causal) or float(o.timestamp) <= ts_s:
+                    pc = getattr(o, "p_cam", None)
+                    if pc:
+                        by_label.setdefault(lbl, []).append((float(o.timestamp), pc))
+        for lbl, pts in by_label.items():
+            pts.sort(key=lambda x: x[0])
+            if len(pts) < 2:
+                continue
+            idxs = sorted({round(j * (len(pts) - 1) / 3) for j in range(4)})
+            picks: list[tuple[float, str, float]] = []
+            for i in idxs:
+                t, pc = pts[i]
+                if picks and t - picks[-1][0] < 5.0:   # merge near-duplicate times
+                    continue
+                dist = (pc[0] ** 2 + pc[1] ** 2 + pc[2] ** 2) ** 0.5
+                picks.append((t, classify_egocentric_relation(pc), dist))
+            if len(picks) >= 2:
+                hist = [(round(t), rel, round(d, 1)) for t, rel, d in picks[:4]]
+                for s in spatial_items:
+                    if str(s.get("label") or "object") == lbl:
+                        s["label_history"] = hist
+
+    # P4 object relations: the graph's `near` edges were measured where both
+    # endpoints were observed together (same chunk anchor), so their distances
+    # are directly comparable — unlike distances between nodes anchored in
+    # different chunks. Restrict to labels of the (causal) retrieved items.
+    if object_relations and ctx.items:
+        id2label = {it.node.node_id: str(it.node.semantic_label or "object") for it in ctx.items}
+        pair_best: dict[tuple[str, str], float] = {}
+        for e in graph.edges:
+            if e.get("relation") != "near":
+                continue
+            a = id2label.get(e.get("source"))
+            b = id2label.get(e.get("target"))
+            if not a or not b or a == b:
+                continue
+            key = tuple(sorted((a, b)))
+            d = float(e.get("distance_m") or 0.0)
+            if key not in pair_best or d < pair_best[key]:
+                pair_best[key] = d
+        if pair_best:
+            graph_relations = [
+                (a, b, round(d, 2))
+                for (a, b), d in sorted(pair_best.items(), key=lambda kv: kv[1])[:6]
+            ]
+            for s in spatial_items:
+                s["graph_relations"] = graph_relations
     return ctx, spatial_items
 
 
@@ -906,6 +1109,10 @@ def build_question_prior(
     enhanced_retrieval: bool = False,
     clean_prior: bool = False,
     typed_prior: bool = False,
+    temporal_history: bool = False,
+    object_relations: bool = False,
+    discovery_order: bool = False,
+    node_ids: bool = False,
 ) -> tuple[str, bool]:
     """Prior text for the MC prompt, and whether the bearing-question exception applied."""
     from directme.retrieval.retriever import summarize_ego_trajectory
@@ -926,6 +1133,10 @@ def build_question_prior(
         question=question,
         wants_count=wants_count,
         ego_summary=ego_summary,
+        temporal_history=temporal_history,
+        object_relations=object_relations,
+        discovery_order=discovery_order,
+        node_ids=node_ids,
     )
     return prior_text, bearing_first
 
@@ -1099,6 +1310,11 @@ def prepare_question_evidence(
     clip_device: str = "cuda",
     image_feat_cache: dict | None = None,
     label_feat_cache: dict | None = None,
+    temporal_history: bool = False,
+    count_extrapolate: bool = False,
+    object_relations: bool = False,
+    discovery_order: bool = False,
+    node_ids: bool = False,
 ) -> dict[str, Any]:
     """Everything the VLM needs for one multiple-choice question except generation.
 
@@ -1128,6 +1344,8 @@ def prepare_question_evidence(
         enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
         clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
         label_feat_cache=label_feat_cache,
+        temporal_history=temporal_history,
+        object_relations=object_relations,
     )
 
     intent = parse_query(question, language=lang)
@@ -1135,6 +1353,10 @@ def prepare_question_evidence(
         question, spatial_items, ctx,
         wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
         clean_prior=clean_prior, typed_prior=typed_prior,
+        temporal_history=temporal_history,
+        object_relations=object_relations,
+        discovery_order=discovery_order,
+        node_ids=node_ids,
     )
     clip_query = clip_query_text(question, options)
 
@@ -1160,6 +1382,20 @@ def prepare_question_evidence(
         )
         frame_ts_list = None
 
+    # P1 counting coverage: the model under-counts because events between the
+    # sampled frames are invisible; state the actual sparsity and allow a
+    # rhythm-based extrapolation instead of the bare "do not under-count".
+    extra_rule = ""
+    if count_extrapolate and intent.wants_count and frame_ts_list and len(frame_ts_list) >= 2:
+        span = float(frame_ts_list[-1] - frame_ts_list[0])
+        gap = span / max(len(frame_ts_list) - 1, 1)
+        extra_rule = (
+            f"- Frame coverage: the {len(frame_ts_list)} frames span ~{span:.0f} s at ~{gap:.0f} s spacing, "
+            "so events between frames are invisible and what you can directly count is a LOWER BOUND. "
+            "If the action or sighting recurs with a regular rhythm across the frames, estimate the "
+            "total count by extrapolating that rhythm."
+        )
+
     prompt = build_mc_prompt_with_prior(
         question=question,
         options=options,
@@ -1167,6 +1403,7 @@ def prepare_question_evidence(
         timestamp_s=ts_s,
         frame_timestamps_s=frame_ts_list,
         visual_first=clean_prior and not bearing_first,
+        extra_rule=extra_rule,
     )
     return {
         "question":            question,
@@ -1225,6 +1462,11 @@ def run_query(
     qct_max_keyframes: int = 36,
     qct_cluster_radius: float = 1.2,
     count_letter_debias: bool = False,
+    temporal_history: bool = False,
+    count_extrapolate: bool = False,
+    object_relations: bool = False,
+    discovery_order: bool = False,
+    node_ids: bool = False,
 ) -> dict[str, Any]:
     """Run the full retrieve-render-generate flow for a single UCS-Bench QA entry.
 
@@ -1292,6 +1534,8 @@ def run_query(
         enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
         clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
         label_feat_cache=lbl_cache,
+        temporal_history=temporal_history,
+        object_relations=object_relations,
     )
     # Zero positive graph nodes after lexical and CLIP-semantic matching.
     has_positive = has_positive_match(ctx)
@@ -1309,6 +1553,10 @@ def run_query(
             question, spatial_items, ctx,
             wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
             clean_prior=clean_prior, typed_prior=typed_prior,
+            temporal_history=temporal_history,
+            object_relations=object_relations,
+            discovery_order=discovery_order,
+            node_ids=node_ids,
         )
         clip_query = clip_query_text(question, options)
         image_size_override: int | None = None
@@ -1532,6 +1780,16 @@ def run_query(
                     continue
             frame_ts_list = None
 
+        # P1 counting coverage (same rationale as in prepare_question_evidence).
+        if count_extrapolate and intent.wants_count and frame_ts_list and len(frame_ts_list) >= 2:
+            span = float(frame_ts_list[-1] - frame_ts_list[0])
+            gap = span / max(len(frame_ts_list) - 1, 1)
+            counting_extra_rule += (
+                f" Frame coverage: the {len(frame_ts_list)} frames span ~{span:.0f} s at ~{gap:.0f} s spacing, "
+                "so events between frames are invisible and what you can directly count is a LOWER BOUND; "
+                "if the action or sighting recurs with a regular rhythm, extrapolate the total count."
+            )
+
         prompt = build_mc_prompt_with_prior(
             question=question,
             options=options,
@@ -1701,6 +1959,11 @@ def run_batch(
     qct_max_keyframes: int = 36,
     qct_cluster_radius: float = 1.2,
     count_letter_debias: bool = False,
+    temporal_history: bool = False,
+    count_extrapolate: bool = False,
+    object_relations: bool = False,
+    discovery_order: bool = False,
+    node_ids: bool = False,
 ) -> list[dict[str, Any]]:
     from collections import defaultdict
 
@@ -1733,6 +1996,11 @@ def run_batch(
                 qct_max_keyframes=qct_max_keyframes,
                 qct_cluster_radius=qct_cluster_radius,
                 count_letter_debias=count_letter_debias,
+                temporal_history=temporal_history,
+                count_extrapolate=count_extrapolate,
+                object_relations=object_relations,
+                discovery_order=discovery_order,
+                node_ids=node_ids,
             )
             results.append(result)
             _print_result(result, verbose=verbose)
@@ -2116,6 +2384,28 @@ def main():
                         help="frame budget for counting questions under --qct_specialist")
     parser.add_argument("--qct_cluster_radius", type=float, default=1.2,
                         help="3D world-space merge radius (m) for counting instance clustering")
+    parser.add_argument("--prompt_temporal_history", action="store_true",
+                        help="P0 (experimental): for past-moment questions, append the matched objects' "
+                             "bearings at their own observation times (from per-observation p_cam) to the "
+                             "prior, so the answer can be anchored at the event time instead of t_q. "
+                             "Untested on the full set; off by default.")
+    parser.add_argument("--count_extrapolate", action="store_true",
+                        help="P1 (experimental): on counting questions, state the frame set's actual time "
+                             "coverage/spacing and allow a rhythm-based extrapolation (what is directly "
+                             "countable is a lower bound; events between frames are invisible). "
+                             "Untested on the full set; off by default.")
+    parser.add_argument("--prompt_object_relations", action="store_true",
+                        help="P4 (experimental): on relative-position / distance-comparison questions, add "
+                             "the matched objects' pairwise distances from the graph's co-observation "
+                             "'near' edges. Untested; off by default.")
+    parser.add_argument("--prompt_discovery_order", action="store_true",
+                        help="P5 (experimental): on landmark/event ordering questions, add a line with "
+                             "when each matched class was first seen. Untested; off by default.")
+    parser.add_argument("--prompt_node_ids", action="store_true",
+                        help="P6 (experimental): list prior items in first-seen order with their entity "
+                             "node ids (ids are assigned in first-detection order, verified concordant "
+                             "with first-seen times), so any ordering question can read discovery order "
+                             "directly. Untested; off by default.")
     parser.add_argument("--count_letter_debias", action="store_true",
                         help="Correct the VLM's letter-position bias on five-option number-word counting "
                              "questions via the first-step option logits (A..E). The five letter utilities "
@@ -2262,6 +2552,11 @@ def main():
             qct_max_keyframes=args.qct_max_keyframes,
             qct_cluster_radius=args.qct_cluster_radius,
             count_letter_debias=args.count_letter_debias,
+            temporal_history=args.prompt_temporal_history,
+            count_extrapolate=args.count_extrapolate,
+            object_relations=args.prompt_object_relations,
+            discovery_order=args.prompt_discovery_order,
+            node_ids=args.prompt_node_ids,
         )
 
         qa_by_qid = {qa.qid: qa for qa in qa_items}

@@ -49,7 +49,7 @@ machine store absolute keyframe paths; this root lets the script re-locate them
 Usage
 -----
 The defaults are the configuration reported for UCS-Bench (128 frames,
-enhanced retrieval, clean prior). Local Transformers::
+enhanced retrieval, clean prior, count-letter debias). Local Transformers::
 
     python examples/evaluate_ucsbench_vlm.py \\
         --qa_dir /data/UCS-Bench/MC_QAs_v20 \\
@@ -214,8 +214,19 @@ class VLMBackend:
         else:
             raise ValueError(f"Unknown backend: {backend}")
 
-    def answer(self, prompt: str, images: list) -> str:
+    def answer(self, prompt: str, images: list, return_letter_scores: bool = False):
+        """Answer one prompt; frames come before the text.
+
+        With ``return_letter_scores`` (local Transformers backend only) also
+        return the first generation step's logits for the option letters A..E,
+        used for count-letter debiasing; the dict is None when the tokenizer
+        cannot address every letter as a single token.
+        """
         if self._generator is not None:
+            if return_letter_scores:
+                text, scores = self._generator.answer_multimodal(
+                    "", prompt, images, return_letter_scores=True)
+                return text, scores
             return self._generator.answer_multimodal("", prompt, images)
 
         from directme.pipeline import QwenVLGenerator
@@ -272,6 +283,26 @@ def _summarise(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _apply_count_letter_debias(results: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Apply ``directme.eval.count_debias`` to this script's rows (key adaptation).
+
+    The helper speaks the internal evaluator's ``is_correct``; this script's
+    rows carry ``correct``. Corrected labels land in ``predicted_label`` /
+    ``correct``, the pre-correction values are kept as ``*_nodebias``.
+    """
+    from directme.eval.count_debias import apply_count_letter_debias
+
+    for r in results:
+        r["is_correct"] = r.get("correct")
+    meta = apply_count_letter_debias(results)
+    for r in results:
+        if "is_correct" in r:
+            r["correct"] = r.pop("is_correct")
+        if "is_correct_nodebias" in r:
+            r["correct_nodebias"] = r.pop("is_correct_nodebias")
+    return meta
+
+
 def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra: dict[str, Any]) -> dict[str, Any]:
     summary = _summarise(results)
     return {
@@ -296,6 +327,12 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
             "strict_causal": not args.no_strict_causal,
             "soft_scoring": not args.no_soft_scoring,
             "frame_fallback": not args.no_frame_fallback,
+            "count_letter_debias": args.count_letter_debias,
+            "prompt_temporal_history": args.prompt_temporal_history,
+            "count_extrapolate": args.count_extrapolate,
+            "prompt_object_relations": args.prompt_object_relations,
+            "prompt_discovery_order": args.prompt_discovery_order,
+            "prompt_node_ids": args.prompt_node_ids,
             "clip_rerank": not args.no_clip_rerank,
             "clip_model": None if args.no_clip_rerank else args.clip_model,
             "input_fps": args.input_fps,
@@ -317,6 +354,21 @@ def run(args: argparse.Namespace) -> int:
     # 1. Questions and graphs. Both are checked before anything is put on a GPU.
     if args.qa_dir and args.questions:
         raise SystemExit("pass either --qa_dir or --questions, not both")
+    if args.count_letter_debias and args.backend != "transformers":
+        # An OpenAI-compatible endpoint does not expose option logits, so the
+        # correction has nothing to read; disable it instead of failing.
+        print("[debias] --count-letter-debias needs the local generator's first-step option "
+              "logits; --backend openai does not expose them — the correction is disabled for "
+              "this run (reproduce_ucsbench.sh passes --no-count-letter-debias automatically)")
+        args.count_letter_debias = False
+    from directme.eval.count_debias import five_number_options
+    from directme.retrieval.query_parser import parse_query
+
+    def wants_count(row: dict[str, Any]) -> bool:
+        # Same gate as the internal evaluator's run_query: number-word counting
+        # questions, as recognised by the query parser AND by the option texts.
+        return bool(parse_query(row["question"]).wants_count)
+
     rows = load_questions_native(args.qa_dir) if args.qa_dir else load_questions_jsonl(args.questions)
     groups = group_by_video(rows)
     if args.shard:
@@ -404,9 +456,24 @@ def run(args: argparse.Namespace) -> int:
                     max_keyframes=args.max_keyframes,
                     clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
                     image_feat_cache=image_feat_cache, label_feat_cache=label_feat_cache,
+                    temporal_history=args.prompt_temporal_history,
+                    count_extrapolate=args.count_extrapolate,
+                    object_relations=args.prompt_object_relations,
+                    discovery_order=args.prompt_discovery_order,
+                    node_ids=args.prompt_node_ids,
                 )
                 images = _load_frames(evidence["frame_paths"])
-                raw_answer = vlm.answer(evidence["prompt"], images)
+                # Letter logits are captured only on number-word counting
+                # questions — the same intent+options gate as the internal
+                # evaluator's run_query (the correction itself runs once the
+                # whole run exists to fit the five letter utilities).
+                letter_logits = None
+                if (args.count_letter_debias and wants_count(r)
+                        and five_number_options(r["options"]) is not None):
+                    raw_answer, letter_logits = vlm.answer(
+                        evidence["prompt"], images, return_letter_scores=True)
+                else:
+                    raw_answer = vlm.answer(evidence["prompt"], images)
             except Exception as exc:
                 errors += 1
                 print(f"[error] {vid} qid={r.get('qid')} {r['question']!r}: {exc}", file=sys.stderr)
@@ -423,6 +490,7 @@ def run(args: argparse.Namespace) -> int:
                 "question": r["question"],
                 "category": r.get("category"),
                 "subcategory": r.get("subcategory"),
+                "options": r["options"],
                 "answer_label": gt,
                 "predicted_label": predicted,
                 "raw_answer": raw_answer,
@@ -433,6 +501,7 @@ def run(args: argparse.Namespace) -> int:
                 "matched_count": evidence["matched_count"],
                 "reachable_count": evidence["reachable_count"],
                 "zero_retrieval": evidence["zero_retrieval"],
+                "letter_logits": letter_logits,
             })
             if args.limit and answered >= args.limit:
                 stop = True
@@ -449,10 +518,25 @@ def run(args: argparse.Namespace) -> int:
         if stop:
             break
 
-    # 5. Report. Complete when every question that has a graph was answered.
+    # 5. Letter-position debias for counting questions — the same mechanism as
+    # the internal evaluator's --count_letter_debias: fitted on this run's own
+    # predicted letters (answer keys never enter the fit) and applied once the
+    # whole run is available, so the summary below reflects corrected labels.
+    debias_meta = None
+    if args.count_letter_debias:
+        debias_meta = _apply_count_letter_debias(results)
+        if debias_meta.get("applied"):
+            beta = {k: round(v, 3) for k, v in debias_meta["beta"].items()}
+            print(f"[debias] letter utilities {beta} on {debias_meta['n_scored']} "
+                  f"count answers; {debias_meta['n_changed']} answers changed")
+        else:
+            print(f"[debias] not applied: {debias_meta.get('reason')}")
+
+    # 6. Report. Complete when every question that has a graph was answered.
     n_with_graph = sum(len(v) for k, v in groups.items() if graph_paths[k] is not None)
     complete = len(results) >= n_with_graph and errors == 0 and not missing
-    _save(args, results, {"n_questions": n_questions, "complete": complete})
+    _save(args, results, {"n_questions": n_questions, "complete": complete,
+                          "count_letter_debias": debias_meta})
     summary = _summarise(results)
     print(f"\n{'=' * 60}\nDirectMe + {args.model} on UCS-Bench\n{'=' * 60}")
     print(f"Questions:        {n_questions}")
@@ -535,6 +619,44 @@ def build_parser() -> argparse.ArgumentParser:
                     help="legacy mode: only node existence is filtered by the question timestamp")
     rt.add_argument("--no-soft-scoring", action="store_true",
                     help="legacy mode: label/color mismatches hard-zero a node's score")
+    rt.add_argument("--count-letter-debias", dest="count_letter_debias",
+                    action="store_true", default=True,
+                    help="correct the VLM's letter-position bias on five-option number-word "
+                         "counting questions via the first-step option logits (on by default; "
+                         "the same mechanism as the internal evaluator's --count_letter_debias). "
+                         "The five letter utilities are fitted on this run's own predicted "
+                         "letters — answer keys never enter the fit — and only number-word "
+                         "counting questions, whose answer keys are position-uniform by "
+                         "construction, are touched. Measured on UCS-Bench v20 (Qwen3-VL-8B): "
+                         "COUNT 36.66%% -> 40.87%%, benchmark 48.02%% -> 49.21%%. Zero extra "
+                         "forward passes; needs --backend transformers.")
+    rt.add_argument("--no-count-letter-debias", dest="count_letter_debias",
+                    action="store_false",
+                    help="disable the count-letter debias correction")
+    rt.add_argument("--prompt-temporal-history", dest="prompt_temporal_history",
+                    action="store_true",
+                    help="experimental (P0): for past-moment questions, append the matched objects' "
+                         "bearings at their observation times to the prior (answer anchored at the event "
+                         "time instead of t_q). Off by default; not part of the reported configuration.")
+    rt.add_argument("--count-extrapolate", dest="count_extrapolate",
+                    action="store_true",
+                    help="experimental (P1): on counting questions, state the frame set's time coverage "
+                         "and allow rhythm-based extrapolation (directly countable = lower bound). Off by "
+                         "default; not part of the reported configuration.")
+    rt.add_argument("--prompt-object-relations", dest="prompt_object_relations",
+                    action="store_true",
+                    help="experimental (P4): on relative-position / distance-comparison questions, add "
+                         "pairwise distances between the matched objects from the graph's co-observation "
+                         "edges. Off by default.")
+    rt.add_argument("--prompt-discovery-order", dest="prompt_discovery_order",
+                    action="store_true",
+                    help="experimental (P5): on ordering questions, add when each matched class was "
+                         "first seen. Off by default.")
+    rt.add_argument("--prompt-node-ids", dest="prompt_node_ids",
+                    action="store_true",
+                    help="experimental (P6): list prior items in first-seen order with their entity "
+                         "node ids (ids increase with first detection time), making discovery order "
+                         "readable to any ordering question. Off by default.")
     rt.add_argument("--no-frame-fallback", action="store_true",
                     help="disable the original-frame fallback (v0.6) and frame filling (v0.7)")
     rt.add_argument("--clip-model", default="ckpts/clip-vit-base-patch32",

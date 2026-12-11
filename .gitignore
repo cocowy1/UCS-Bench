@@ -117,3 +117,6 @@ conda-env/
 
 # local experiment outputs (cited diagnostics artifacts are force-added)
 /ucsbench_output/
+
+# local evaluation outputs of reproduce_ucsbench.sh / evaluate_ucsbench_vlm.py
+/results/
