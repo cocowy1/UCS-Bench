@@ -275,7 +275,7 @@ def clip_match_graph_labels(
 
 @torch.no_grad()
 def clip_score_paths(
-    question: str,
+    question: str | list[str],
     keyframe_paths: list[str],
     clip_model,
     clip_processor,
@@ -283,11 +283,20 @@ def clip_score_paths(
     batch_size: int = 32,
     image_feat_cache: dict[str, torch.Tensor] | None = None,
 ) -> tuple[list[str], list[float]]:
-    """Return ``(valid_paths, clip_cosine_scores)`` in input order (batched + cached)."""
+    """Return ``(valid_paths, clip_cosine_scores)`` in input order (batched + cached).
+
+    ``question`` may be a list of query texts (e.g. the question plus one
+    "a photo of <label>" per parsed object label); a frame is then scored by its
+    best query, which keeps every option/label reachable instead of truncating
+    one concatenated string at CLIP's 77-token limit.
+    """
     if not keyframe_paths or clip_model is None or clip_processor is None:
         return [], []
 
-    text_feat = _clip_encode_text([question], clip_model, clip_processor, device)
+    queries = [question] if isinstance(question, str) else [q for q in question if str(q).strip()]
+    if not queries:
+        return [], []
+    text_feat = _clip_encode_text(queries, clip_model, clip_processor, device)
 
     valid_paths: list[str] = []
     cached_feats: dict[str, torch.Tensor] = {}
@@ -325,15 +334,13 @@ def clip_score_paths(
                 image_feat_cache[p] = f
 
     all_feats = torch.stack([cached_feats[p] for p in valid_paths], dim=0).to(device)
-    scores = (all_feats @ text_feat.T).squeeze(-1).tolist()
-    if isinstance(scores, float):
-        scores = [scores]
+    scores = (all_feats @ text_feat.T).max(dim=1).values.tolist()
     return valid_paths, [float(s) for s in scores]
 
 
 @torch.no_grad()
 def clip_rerank_paths(
-    question: str,
+    question: str | list[str],
     keyframe_paths: list[str],
     clip_model,
     clip_processor,
@@ -1031,7 +1038,9 @@ def retrieve_spatial_context(
                 "obs_count":        len(causal_obs),
                 "first_seen_s":     round(min(obs_ts), 1) if obs_ts else None,
                 "last_seen_s":      round(max(obs_ts), 1) if obs_ts else None,
-                "keyframes":        it.keyframes or it.node.keyframes,
+                # Under strict causality never fall back to the node's
+                # full-history keyframes: they can postdate t_q.
+                "keyframes":        it.keyframes or ([] if strict_causal else it.node.keyframes),
             }
         )
 
@@ -1146,9 +1155,30 @@ def clip_query_text(question: str, options: dict[str, str]) -> str:
     return question + "\n" + "\n".join(f"{k}. {v}" for k, v in sorted(options.items()))
 
 
+def clip_label_query_texts(
+    question: str,
+    labels: list[str] | None,
+    intent_labels: list[str] | None = None,
+    max_labels: int = 8,
+) -> list[str]:
+    """Multi-query CLIP text: the question plus one short "a photo of <label>" per label.
+
+    The concatenated question + options routinely exceeds CLIP's 77-token text
+    limit (48.3% of UCS-Bench v20), silently dropping the trailing options; the
+    parsed question labels and the option-matched graph labels name the same
+    objects in a few tokens each. Frames are scored by their best query.
+    """
+    seen: dict[str, None] = {}
+    for label in list(intent_labels or []) + list(labels or []):
+        if label and str(label).strip():
+            seen.setdefault(str(label).strip(), None)
+    out = [question] + [f"a photo of {label.lower()}" for label in list(seen)[:max_labels]]
+    return out
+
+
 def select_hybrid_frames(
     ctx,
-    clip_query: str,
+    clip_query: str | list[str],
     *,
     budget: int,
     causal_frames: list[str],
@@ -1190,12 +1220,16 @@ def select_hybrid_frames(
     )
     _add_paths(_uniform_sample_inclusive(causal_frames, n_backbone))
 
-    # C. Positively-matched graph keyframes (CLIP-reranked)
+    # C. Positively-matched graph keyframes (CLIP-reranked). Restricted to the
+    # causal frame set: a node whose stored observation window holds nothing at
+    # or before t_q falls back to its full-history keyframes, which would leak
+    # post-question frames (714 items on 348 of the 8,114 v20 questions).
     remaining = budget - len(picked)
     n_graph_keyframes = 0
+    causal_set = set(causal_frames)
     pos_graph_paths = [
         p for p in collect_keyframe_paths(ctx, frames_root=frames_root, positive_only=True)
-        if p not in picked_set
+        if p not in picked_set and p in causal_set
     ]
     if remaining > 0 and pos_graph_paths:
         ranked_graph = clip_rerank_paths(
@@ -1232,7 +1266,7 @@ def select_hybrid_frames(
 
 def select_graph_keyframes(
     ctx,
-    clip_query: str,
+    clip_query: str | list[str],
     *,
     frames_root: str | None,
     video_uid: str | None,
@@ -1304,6 +1338,7 @@ def prepare_question_evidence(
     semantic_label_sim: float = 0.85,
     clean_prior: bool = False,
     typed_prior: bool = False,
+    clip_label_queries: bool = False,
     max_keyframes: int = 32,
     clip_model=None,
     clip_processor=None,
@@ -1358,7 +1393,11 @@ def prepare_question_evidence(
         discovery_order=discovery_order,
         node_ids=node_ids,
     )
-    clip_query = clip_query_text(question, options)
+    if clip_label_queries:
+        option_labels = [it.get("label") for it in spatial_items if it.get("match_type") in ("semantic_match", "option_match")]
+        clip_query = clip_label_query_texts(question, option_labels, intent_labels=intent.labels)
+    else:
+        clip_query = clip_query_text(question, options)
 
     if enhanced_retrieval:
         selected_paths, n_graph_keyframes, n_fallback_keyframes = select_hybrid_frames(
@@ -1455,6 +1494,7 @@ def run_query(
     clean_prior: bool = False,
     prior_first_prompt: bool = False,
     typed_prior: bool = False,
+    clip_label_queries: bool = False,
     cot: bool = False,
     qct_specialist: bool = False,
     qct_visual_marks: bool = False,
@@ -1558,7 +1598,11 @@ def run_query(
             discovery_order=discovery_order,
             node_ids=node_ids,
         )
-        clip_query = clip_query_text(question, options)
+        if clip_label_queries:
+            option_labels = [it.get("label") for it in spatial_items if it.get("match_type") in ("semantic_match", "option_match")]
+            clip_query = clip_label_query_texts(question, option_labels, intent_labels=intent.labels)
+        else:
+            clip_query = clip_query_text(question, options)
         image_size_override: int | None = None
         counting_extra_rule: str = ""
 
@@ -1952,6 +1996,7 @@ def run_batch(
     clean_prior: bool = False,
     prior_first_prompt: bool = False,
     typed_prior: bool = False,
+    clip_label_queries: bool = False,
     cot: bool = False,
     qct_specialist: bool = False,
     qct_visual_marks: bool = False,
@@ -1989,6 +2034,7 @@ def run_batch(
                 clean_prior=clean_prior,
                 prior_first_prompt=prior_first_prompt,
                 typed_prior=typed_prior,
+                clip_label_queries=clip_label_queries,
                 cot=cot,
                 qct_specialist=qct_specialist,
                 qct_visual_marks=qct_visual_marks,
@@ -2406,14 +2452,24 @@ def main():
                              "node ids (ids are assigned in first-detection order, verified concordant "
                              "with first-seen times), so any ordering question can read discovery order "
                              "directly. Untested; off by default.")
+    parser.add_argument("--clip_label_queries", action="store_true",
+                        help="Score CLIP frame reranking against the question plus one short 'a photo of "
+                             "<label>' query per parsed/option-matched label (best query wins) instead of "
+                             "one concatenated question+options string, 48.3%% of which exceeds CLIP's "
+                             "77-token limit. Measured (Qwen3-VL-8B, 512 px, debias on): sample64 +0.55 "
+                             "pp, held-out 100 videos +0.46 pp, pooled +0.49 pp (+40/-28, p=0.18). Off "
+                             "by default; not part of the reported configuration.")
+    parser.add_argument("--count_logit_center", action="store_true",
+                        help="use leave-one-video-out mean logit calibration on the complete Qwen "
+                             "evaluation. For sharding use the public --merge-shards workflow.")
     parser.add_argument("--count_letter_debias", action="store_true",
                         help="Correct the VLM's letter-position bias on five-option number-word counting "
                              "questions via the first-step option logits (A..E). The five letter utilities "
                              "are fitted on this run's own predicted letters; answer keys never enter the "
                              "fit, and only number-word counting questions are touched. Measured effect on "
-                             "UCS-Bench v20 full set: COUNT 36.66% -> 41.08% (+4.4pp, +194/-92, McNemar "
+                             "UCS-Bench v20 full set: COUNT 36.66%% -> 41.08%% (+4.4pp, +194/-92, McNemar "
                              "p<1e-4, every row corrected with parameters fitted on videos it does not "
-                             "belong to), benchmark 48.02% -> 49.25%. Zero extra forward passes. Needs a "
+                             "belong to), benchmark 48.02%% -> 49.25%%. Zero extra forward passes. Needs a "
                              "generator with single-token A..E (Qwen3-VL); off by default.")
 
     parser.add_argument("--max_new_tokens", type=int, default=32)
@@ -2451,6 +2507,10 @@ def main():
     parser.add_argument("--input_fps", type=float, default=1.0)
 
     args = parser.parse_args()
+    if args.count_logit_center:
+        if args.mode != "qwen":
+            parser.error("--count_logit_center requires --mode qwen")
+        args.count_letter_debias = True
     clip_device = "cuda" if torch.cuda.is_available() else "cpu"
     clip_model, clip_processor = load_clip(
         "/data/ywang/my_projects/VideoUnderstanding/Directme/ckpts/clip-vit-base-patch32",
@@ -2545,6 +2605,7 @@ def main():
             clean_prior=args.clean_prior,
             prior_first_prompt=args.prior_first_prompt,
             typed_prior=args.typed_prior,
+            clip_label_queries=args.clip_label_queries,
             cot=args.cot,
             qct_specialist=args.qct_specialist,
             qct_visual_marks=args.qct_visual_marks,
@@ -2613,7 +2674,21 @@ def main():
     if args.count_letter_debias:
         from directme.eval.count_debias import apply_count_letter_debias
 
-        debias_meta = apply_count_letter_debias(details)
+        if args.count_logit_center:
+            from directme.eval.count_center import apply_count_center
+            from directme.eval.count_debias import five_number_options
+            from directme.retrieval.query_parser import parse_query
+
+            if len(details) != sum(map(len, video2qas.values())):
+                raise ValueError("Refusing to calibrate an incomplete evaluation")
+            for row in details:
+                eligible = (five_number_options(row["options"]) is not None
+                            and parse_query(row["question"]).wants_count)
+                if eligible != (row.get("letter_logits") is not None):
+                    raise ValueError(f"Unexpected count score coverage: {row['qid']}")
+            debias_meta = apply_count_center(details)
+        else:
+            debias_meta = apply_count_letter_debias(details)
         overall = EvalResult()
         by_qtype = defaultdict(EvalResult)
         by_category = defaultdict(EvalResult)
@@ -2628,7 +2703,9 @@ def main():
             by_category[r["category"]].add(ok)
             by_subcategory[r["subcategory"]].add(ok)
             by_category_subcategory[f"{r['category']} || {r['subcategory']}"].add(ok)
-        if debias_meta.get("applied"):
+        if args.count_logit_center:
+            print(f"[center] {debias_meta['n_changed']} of {debias_meta['n_scored']} answers changed")
+        elif debias_meta.get("applied"):
             print(f"[debias] letter utilities {debias_meta['beta']} on {debias_meta['n_scored']} "
                   f"count answers; {debias_meta['n_changed']} answers changed")
         else:
@@ -2656,6 +2733,9 @@ def main():
             "soft_scoring": not args.no_soft_scoring,
             "min_keyframes": args.min_keyframes,
             "frame_fallback": not args.no_frame_fallback,
+            "count_letter_debias": args.count_letter_debias,
+            "count_logit_center": args.count_logit_center,
+            "clip_label_queries": args.clip_label_queries,
         },
     }
 

@@ -49,6 +49,9 @@
 #                         ..._smoke.json for --smoke)
 #   --limit N             stop after N questions (smoke test of the smoke test)
 #   --resume              continue an interrupted run from its output file
+#   --count-logit-center  use cross-video logit centering for numeric counting
+#   --clip-label-queries  enable multi-query CLIP retrieval
+#   --merge-shard FILE    repeat for each raw centered-mode shard to finalize
 #   --shard I/N           evaluate only shard I of N (run N copies for N GPUs)
 #   --dry-run             resolve everything, print the plan, execute nothing
 #
@@ -78,6 +81,9 @@ OUT=""
 LIMIT=""
 RESUME=0
 SHARD=""
+CENTER=0
+LABEL_QUERIES=0
+MERGE_INPUTS=()
 MAX_KEYFRAMES=128
 TEMPORAL_BACKBONE_RATIO=0.65
 
@@ -109,6 +115,9 @@ while [ $# -gt 0 ]; do
         --limit) LIMIT=$2; shift ;;
         --resume) RESUME=1 ;;
         --shard) SHARD=$2; shift ;;
+        --count-logit-center) CENTER=1 ;;
+        --clip-label-queries) LABEL_QUERIES=1 ;;
+        --merge-shard) MERGE_INPUTS+=("$2"); shift ;;
         -h|--help) grep '^#' "$0" | tail -n +2 | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -117,6 +126,17 @@ done
 
 [ "$BACKEND" = transformers ] || [ "$BACKEND" = openai ] || die "--backend must be transformers or openai"
 [ "$BACKEND" = transformers ] || [ -n "$BASE_URL" ] || die "--backend openai needs --base-url (e.g. http://localhost:8000/v1)"
+
+EXTRA_FLAGS=()
+if (( CENTER )); then
+    [ "$BACKEND" = transformers ] || die "--count-logit-center requires transformers"
+    EXTRA_FLAGS+=(--count-logit-center)
+fi
+if (( LABEL_QUERIES )); then EXTRA_FLAGS+=(--clip-label-queries); fi
+if (( ${#MERGE_INPUTS[@]} )); then
+    (( CENTER )) || die "--merge-shard requires --count-logit-center"
+    EXTRA_FLAGS+=(--merge-shards "${MERGE_INPUTS[@]}")
+fi
 
 hf_download() {
     if command -v huggingface-cli >/dev/null 2>&1; then
@@ -208,6 +228,7 @@ if [ $DRY_RUN = 1 ]; then
     echo
     echo "  eval command:"
     if [ "$BACKEND" = openai ]; then debias_flag="--no-count-letter-debias"; else debias_flag="--count-letter-debias"; fi
+    debias_flag="$debias_flag ${EXTRA_FLAGS[*]}"
     echo "    $PYTHON examples/evaluate_ucsbench_vlm.py --qa_dir '$EVAL_QA_DIR' \\"
     echo "        --graphs-dir '$GRAPHS_DIR' --frames-root '$FRAMES' --clip-model '$CLIP' \\"
     echo "        --backend $BACKEND --model '$MODEL' $debias_flag \\"
@@ -318,13 +339,18 @@ fi
 if [ -n "$LIMIT" ]; then EVAL_CMD+=(--limit "$LIMIT"); fi
 if [ $RESUME = 1 ]; then EVAL_CMD+=(--resume); fi
 if [ -n "$SHARD" ]; then EVAL_CMD+=(--shard "$SHARD"); fi
+EVAL_CMD+=("${EXTRA_FLAGS[@]}")
 
 note "frames/model caches are downloaded by the VLM library on first use (HF_HOME/HF_ENDPOINT apply)"
 note "running: ${EVAL_CMD[*]}"
 "${EVAL_CMD[@]}"
 
 note "done — results: $OUT"
-if [ $SMOKE = 0 ]; then
+if (( CENTER )); then
+    if [ -n "$SHARD" ]; then
+        note "Raw shard saved. Finalize once with --count-logit-center and one --merge-shard FILE per shard."
+    fi
+elif [ $SMOKE = 0 ]; then
     note "full-run reference (this code, v2 graphs, Qwen3-VL-8B, greedy, count-letter
       debias on): 49.21% overall (48.02% with --no-count-letter-debias). Much lower
       usually means v1 graphs or legacy flags (README, 'Reproduction status').

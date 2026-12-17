@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from directme.eval.eval_ucsbench import (
     _select_recent_anchor_paths,
@@ -159,3 +160,69 @@ def test_parse_option_from_cot_answer():
     assert parse_option_from_answer("D") == "D"
     assert parse_option_from_answer("A. To your left") == "A"
 
+
+def test_clip_label_query_texts_deduplicates_and_caps():
+    from directme.eval.eval_ucsbench import clip_label_query_texts
+
+    out = clip_label_query_texts("Where is the bucket?", ["Bucket", "bucket", "Mop"], intent_labels=["Chair"], max_labels=2)
+    assert out[0] == "Where is the bucket?"
+    assert out[1:] == ["a photo of chair", "a photo of bucket"]
+
+
+def test_clip_score_paths_takes_best_of_multiple_queries(tmp_path, monkeypatch):
+    import torch
+    from PIL import Image
+    import directme.eval.eval_ucsbench as E
+
+    paths = []
+    for name in ("f0", "f1"):
+        p = tmp_path / f"{name}.png"
+        Image.new("RGB", (4, 4)).save(p)
+        paths.append(str(p))
+
+    # query 1 matches image 1, query 2 matches image 2
+    monkeypatch.setattr(E, "_clip_encode_text", lambda texts, *_a, **_k: torch.tensor([[1.0, 0.0]]) if len(texts) == 1 else torch.tensor([[1.0, 0.0], [0.0, 1.0]]))
+
+    class _M:
+        def get_image_features(self, **_kw):
+            return torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+
+    class _P:
+        def __call__(self, **_kw):
+            return self
+        def to(self, _device):
+            return {}
+    valid, scores = E.clip_score_paths(["q1", "q2"], paths, _M(), _P(), device="cpu")
+    assert valid == paths
+    assert scores == pytest.approx([1.0, 1.0])
+    # a single query must not see the other image's match
+    _, single = E.clip_score_paths("q1", paths, _M(), _P(), device="cpu")
+    assert single[0] == pytest.approx(1.0) and single[1] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_hybrid_frames_never_take_post_question_keyframes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    import directme.eval.eval_ucsbench as E
+
+    causal, future = [], []
+    for i in (1, 2):
+        p = tmp_path / f"frame_{i:06d}.png"
+        Image.new("RGB", (2, 2)).save(p)
+        causal.append(str(p))
+    p = tmp_path / "frame_999999.png"
+    Image.new("RGB", (2, 2)).save(p)
+    future.append(str(p))
+
+    item = SimpleNamespace(keyframes=causal + future, match_type="matched")
+    ctx = SimpleNamespace(items=[item])
+    monkeypatch.setattr(E, "clip_rerank_paths", lambda question, keyframe_paths, **_kw: list(keyframe_paths))
+
+    picked, n_graph, _ = E.select_hybrid_frames(
+        ctx, "q", budget=8, causal_frames=causal, temporal_backbone_ratio=0.0,
+        clip_model=object(), clip_processor=object(),
+    )
+    assert future[0] not in picked
+    assert all(p in causal for p in picked)
+    # the causal frames arrive through the recent-anchor block, so no graph slot is needed
+    assert n_graph == 0

@@ -119,16 +119,24 @@ def apply_count_letter_debias(details: list[dict[str, Any]]) -> dict[str, Any] |
     metadata dict (or the reason it was skipped).
     """
     scored = [r for r in details if isinstance(r.get("letter_logits"), dict) and len(r["letter_logits"]) == 5]
-    beta = fit_letter_position_bias(scored)
+    # --resume can mix a previously corrected checkpoint with fresh answers.
+    # Fit on the original model decisions and keep their provenance intact.
+    fit_rows = [
+        {"options": r.get("options"),
+         "predicted_label": r.get("predicted_label_nodebias", r.get("predicted_label"))}
+        for r in scored
+    ]
+    beta = fit_letter_position_bias(fit_rows)
     if beta is None:
         return {"applied": False, "reason": f"fewer than {MIN_ROWS_FOR_FIT} scored count rows", "n_scored": len(scored)}
 
     flipped = same = 0
     for r in scored:
         new = debias_letter(r["letter_logits"], beta)
-        r["predicted_label_nodebias"] = r.get("predicted_label")
-        r["is_correct_nodebias"] = r.get("is_correct")
-        if new != r.get("predicted_label"):
+        if "predicted_label_nodebias" not in r:
+            r["predicted_label_nodebias"] = r.get("predicted_label")
+            r["is_correct_nodebias"] = r.get("is_correct")
+        if new != r["predicted_label_nodebias"]:
             flipped += 1
         else:
             same += 1

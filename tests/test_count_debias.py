@@ -106,3 +106,27 @@ def test_apply_skips_small_runs():
     meta = apply_count_letter_debias(
         _synthetic_rows(rng, 10, lambda r: 0.0))
     assert meta["applied"] is False and "reason" in meta
+
+
+def test_resume_reuses_raw_predictions():
+    """A finished shard can be loaded again by the public --resume path."""
+    from copy import deepcopy
+
+    from examples.evaluate_ucsbench_vlm import _apply_count_letter_debias
+
+    rows = []
+    for i in range(MIN_ROWS_FOR_FIT):
+        raw = "ABCDE"[i % 5]
+        rows.append({
+            "options": _options([(i + j) % 5 for j in range(5)]),
+            "predicted_label": raw,
+            "correct": raw == "A",
+            "answer_label": "A",
+            "letter_logits": {letter: float(letter == "B") for letter in "ABCDE"},
+        })
+    first = _apply_count_letter_debias(rows)
+    assert first["n_changed"] > 0
+    once = deepcopy(rows)
+    second = _apply_count_letter_debias(rows)
+    assert rows == once
+    assert second == first

@@ -479,6 +479,54 @@ python directme/eval/eval_ucsbench.py \
   --output results/directme_qwen3vl_internal.json
 ```
 
+#### Cross-video count calibration
+
+Add `--count-logit-center` to the public Transformers command or
+`reproduce_ucsbench.sh` to replace the legacy count correction. The internal
+Qwen evaluator accepts `--count_logit_center` for a single complete run.
+The retrieval switch `--clip-label-queries` is independent.
+
+For each numeric count question, the evaluator centers its five first-step
+logits by their row mean. It averages those vectors across eligible questions
+from all other videos, subtracts the resulting A–E offsets from this video's
+logits and chooses the largest score. The fit sees no answer keys. This is a
+transductive evaluation using unlabeled model outputs across videos. It needs
+at least 50 eligible answers outside each scored video and unique question IDs.
+For a fixed calibration split use `python -m tools.calibrate_count_logits`
+with `--fit-videos` on the raw shards, which excludes those videos from scoring.
+
+On UCS-Bench v20 (532 videos, v2 graphs, Qwen3-VL-8B-Instruct, greedy,
+512 px, up to 128 frames, label queries enabled), the same 8,114 predictions
+scored 48.20% raw (3,911), 49.49% with legacy correction (4,016), and
+**50.57% with cross-video centering (4,103)**. Of 2,382 COUNT questions,
+2,177 met the calibration gate. Relative to legacy correction, 182 errors
+were fixed and 95 correct answers became errors. Other question types
+were unchanged. This opt-in result uses the original option order and is
+only five correct answers above the 50.5% threshold. Generalization to
+unseen videos or reordered options is unverified.
+
+For multiple GPUs, give each shard its own output path. Shard accuracy is raw.
+Run the merge once with the same input and inference flags. This example uses
+two GPUs and existing local data. The merge checks question coverage, duplicate
+IDs and settings, then writes calibrated predictions and the raw summary.
+
+```bash
+args=(--qa_dir "$QA_DIR" --graphs-dir "$GRAPHS_DIR" --frames-root "$FRAMES_ROOT"
+      --backend transformers --model "$MODEL" --clip-model ckpts/clip-vit-base-patch32
+      --count-logit-center --clip-label-queries --max-image-size 512 --max-keyframes 128)
+for i in 0 1; do
+    CUDA_VISIBLE_DEVICES=$i python examples/evaluate_ucsbench_vlm.py "${args[@]}" \
+        --shard "$i/2" --out "results/center_$i.json" &
+done
+wait
+python examples/evaluate_ucsbench_vlm.py "${args[@]}" \
+    --merge-shards results/center_0.json results/center_1.json --out results/center_all.json
+```
+
+With the shell wrapper, repeat `--merge-shard FILE` once per input shard.
+For a failed shard, resume only that shard with unchanged inputs and settings.
+Keep the raw shards so different calibration schemes can use identical predictions.
+
 ### Reproduction status
 
 UCS-Bench v20, 532 videos / 8,114 questions, Qwen3-VL-8B with greedy decoding.

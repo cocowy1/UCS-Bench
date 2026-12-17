@@ -320,6 +320,7 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
             "reachable_radius_m": args.reachable_radius_m,
             "enhanced_retrieval": not args.no_enhanced_retrieval,
             "clean_prior": not args.no_clean_prior,
+            "clip_label_queries": args.clip_label_queries,
             "max_keyframes": args.max_keyframes,
             "temporal_backbone_ratio": args.temporal_backbone_ratio,
             "semantic_label_sim": args.semantic_label_sim,
@@ -328,6 +329,7 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
             "soft_scoring": not args.no_soft_scoring,
             "frame_fallback": not args.no_frame_fallback,
             "count_letter_debias": args.count_letter_debias,
+            "count_logit_center": args.count_logit_center,
             "prompt_temporal_history": args.prompt_temporal_history,
             "count_extrapolate": args.count_extrapolate,
             "prompt_object_relations": args.prompt_object_relations,
@@ -342,6 +344,75 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
     }
 
 
+def _matches_settings(saved, settings):
+    """Accept the original experiment's two extra switches only when disabled."""
+    config = saved["config"].copy()
+    for name in ("event_time_anchor", "count_retrieval_bypass"):
+        if config.get(name) is False:
+            del config[name]
+    return config == settings["config"] and all(
+        saved[k] == settings[k] for k in ("model", "backend")
+    )
+
+
+def _restore_raw_answers(rows):
+    """Resume from model answers so even a completed run retains its raw summary."""
+    for row in rows:
+        if "predicted_label_nodebias" in row:
+            row["predicted_label"] = row.pop("predicted_label_nodebias")
+            row["correct"] = row.pop("correct_nodebias")
+
+
+def _merge_centered(args, questions):
+    """Validate all raw shards against the requested inputs before global calibration."""
+    from directme.eval.count_center import apply_count_center
+    from directme.eval.count_debias import five_number_options
+    from directme.retrieval.query_parser import parse_query
+
+    expected = {r["qid"]: r for r in questions}
+    if len(expected) != len(questions) or not all(expected):
+        raise ValueError("Expected unique nonempty question IDs")
+    settings = build_report(args, [], {})
+    merged = {}
+    for file in args.merge_shards:
+        if file.resolve() == Path(args.out).resolve():
+            raise ValueError("Use a separate output file for the merged run")
+        shard = json.loads(file.read_text(encoding="utf-8"))
+        batch = shard["predictions"]
+        if not shard["complete"] or len(batch) != shard["n_questions"]:
+            raise ValueError(f"Incomplete shard: {file}")
+        if not _matches_settings(shard, settings):
+            raise ValueError(f"Configuration mismatch: {file}")
+        for row in batch:
+            qid = row["qid"]
+            if qid not in expected or qid in merged:
+                raise ValueError(f"Unknown or duplicate qid: {qid}")
+            src = expected[qid]
+            if question_key(row) != question_key(src) or any(
+                row[k] != src[k] for k in ("question", "options", "answer_label")
+            ):
+                raise ValueError(f"Question mismatch: {qid}")
+            eligible = (five_number_options(src["options"]) is not None
+                        and parse_query(src["question"]).wants_count)
+            if eligible != (row.get("letter_logits") is not None):
+                raise ValueError(f"Unexpected count score coverage: {qid}")
+            if row["predicted_label"] not in row["options"] or "predicted_label_nodebias" in row:
+                raise ValueError(f"Expected an uncalibrated model answer: {qid}")
+            if not 0 < row["num_keyframes"] <= args.max_keyframes:
+                raise ValueError(f"Invalid frame count: {qid}")
+            merged[qid] = row
+    if len(merged) != len(expected):
+        raise ValueError(f"Missing {len(expected) - len(merged)} questions")
+    results = [merged[q] for q in expected]
+    raw = _summarise(results)
+    meta = apply_count_center(results, correct_key="correct")
+    _save(args, results, {"n_questions": len(results), "complete": True,
+                          "raw_summary": raw, "count_letter_debias": meta,
+                          "shards": [str(p) for p in args.merge_shards]})
+    print(f"[center] {raw['n_correct']} -> {_summarise(results)['n_correct']} / {len(results)}")
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     from directme.eval.eval_ucsbench import (
         find_graph_for_uid,
@@ -354,6 +425,10 @@ def run(args: argparse.Namespace) -> int:
     # 1. Questions and graphs. Both are checked before anything is put on a GPU.
     if args.qa_dir and args.questions:
         raise SystemExit("pass either --qa_dir or --questions, not both")
+    if args.count_logit_center and (not args.count_letter_debias or args.backend != "transformers"):
+        raise SystemExit("--count-logit-center needs local Transformers and count letter logits")
+    if args.merge_shards and (not args.count_logit_center or args.shard or args.limit or args.resume):
+        raise SystemExit("--merge-shards requires --count-logit-center without --shard/--limit/--resume")
     if args.count_letter_debias and args.backend != "transformers":
         # An OpenAI-compatible endpoint does not expose option logits, so the
         # correction has nothing to read; disable it instead of failing.
@@ -370,6 +445,8 @@ def run(args: argparse.Namespace) -> int:
         return bool(parse_query(row["question"]).wants_count)
 
     rows = load_questions_native(args.qa_dir) if args.qa_dir else load_questions_jsonl(args.questions)
+    if args.merge_shards:
+        return _merge_centered(args, rows)
     groups = group_by_video(rows)
     if args.shard:
         index, count = (int(x) for x in args.shard.split("/"))
@@ -396,7 +473,18 @@ def run(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     done: set[tuple] = set()
     if args.resume and Path(args.out).is_file():
-        previous = json.loads(Path(args.out).read_text(encoding="utf-8")).get("predictions", [])
+        checkpoint = json.loads(Path(args.out).read_text(encoding="utf-8"))
+        if args.count_logit_center:
+            settings = build_report(args, [], {})
+            if not _matches_settings(checkpoint, settings):
+                raise ValueError("Resume configuration mismatch")
+        previous = checkpoint.get("predictions", [])
+        if args.count_logit_center:
+            expected = {question_key(r) for group in groups.values() for r in group}
+            keys = {question_key(r) for r in previous}
+            if len(keys) != len(previous) or not keys <= expected:
+                raise ValueError("Resume shard mismatch or duplicate questions")
+            _restore_raw_answers(previous)
         results = list(previous)
         done = {question_key(r) for r in previous}
         print(f"[resume] {len(done)} answered questions found in {args.out}")
@@ -453,6 +541,7 @@ def run(args: argparse.Namespace) -> int:
                     temporal_backbone_ratio=args.temporal_backbone_ratio,
                     semantic_label_sim=args.semantic_label_sim,
                     clean_prior=not args.no_clean_prior,
+                    clip_label_queries=args.clip_label_queries,
                     max_keyframes=args.max_keyframes,
                     clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
                     image_feat_cache=image_feat_cache, label_feat_cache=label_feat_cache,
@@ -463,6 +552,12 @@ def run(args: argparse.Namespace) -> int:
                     node_ids=args.prompt_node_ids,
                 )
                 images = _load_frames(evidence["frame_paths"])
+                if args.count_logit_center:
+                    times = evidence.get("frame_timestamps_s")
+                    if not images or len(images) != len(evidence["frame_paths"]):
+                        raise ValueError("Missing or unreadable visual evidence")
+                    if times and not args.no_strict_causal and max(times) > r["timestamp"] + 1e-6:
+                        raise ValueError("Post-question frame in strict causal evaluation")
                 # Letter logits are captured only on number-word counting
                 # questions — the same intent+options gate as the internal
                 # evaluator's run_query (the correction itself runs once the
@@ -472,6 +567,8 @@ def run(args: argparse.Namespace) -> int:
                         and five_number_options(r["options"]) is not None):
                     raw_answer, letter_logits = vlm.answer(
                         evidence["prompt"], images, return_letter_scores=True)
+                    if args.count_logit_center and not letter_logits:
+                        raise ValueError("Missing first-step count logits")
                 else:
                     raw_answer = vlm.answer(evidence["prompt"], images)
             except Exception as exc:
@@ -481,6 +578,10 @@ def run(args: argparse.Namespace) -> int:
                 continue
 
             predicted = parse_option_from_answer(raw_answer)
+            if args.count_logit_center and predicted not in r["options"]:
+                errors += 1
+                print(f"[error] invalid prediction for {r['qid']}", file=sys.stderr)
+                continue
             gt = r.get("answer_label") or ""
             correct = (predicted == gt) if gt else None
             results.append({
@@ -496,6 +597,7 @@ def run(args: argparse.Namespace) -> int:
                 "raw_answer": raw_answer,
                 "correct": correct,
                 "num_keyframes": len(images),
+                **({"frame_timestamps_s": times} if args.count_logit_center else {}),
                 "num_graph_keyframes": evidence["num_graph_keyframes"],
                 "num_fallback_keyframes": evidence["num_fallback_keyframes"],
                 "matched_count": evidence["matched_count"],
@@ -523,7 +625,18 @@ def run(args: argparse.Namespace) -> int:
     # predicted letters (answer keys never enter the fit) and applied once the
     # whole run is available, so the summary below reflects corrected labels.
     debias_meta = None
-    if args.count_letter_debias:
+    extra = {}
+    if args.count_logit_center:
+        from directme.eval.count_center import apply_count_center
+
+        extra["raw_summary"] = _summarise(results)
+        if args.shard or errors or len(results) != n_questions:
+            debias_meta = {"method": "leave_one_video_out", "applied": False,
+                           "reason": "pending complete run or --merge-shards"}
+            print("[center] raw predictions only. Merge all complete shards before reporting.")
+        else:
+            debias_meta = apply_count_center(results, correct_key="correct")
+    elif args.count_letter_debias:
         debias_meta = _apply_count_letter_debias(results)
         if debias_meta.get("applied"):
             beta = {k: round(v, 3) for k, v in debias_meta["beta"].items()}
@@ -536,7 +649,7 @@ def run(args: argparse.Namespace) -> int:
     n_with_graph = sum(len(v) for k, v in groups.items() if graph_paths[k] is not None)
     complete = len(results) >= n_with_graph and errors == 0 and not missing
     _save(args, results, {"n_questions": n_questions, "complete": complete,
-                          "count_letter_debias": debias_meta})
+                          "count_letter_debias": debias_meta, **extra})
     summary = _summarise(results)
     print(f"\n{'=' * 60}\nDirectMe + {args.model} on UCS-Bench\n{'=' * 60}")
     print(f"Questions:        {n_questions}")
@@ -566,7 +679,9 @@ def _save(args: argparse.Namespace, results: list[dict[str, Any]], extra: dict[s
         return
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(build_report(args, results, extra), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    tmp.write_text(json.dumps(build_report(args, results, extra), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(out)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -591,6 +706,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="evaluate the videos that have a scene graph instead of stopping")
 
     ev = p.add_argument_group("evaluation")
+    ev.add_argument("--count-logit-center", action="store_true",
+                    help="replace legacy calibration with leave-one-video-out mean logit subtraction. "
+                         "Shards store raw answers until --merge-shards runs.")
+    ev.add_argument("--merge-shards", nargs="+", type=Path, metavar="FILE",
+                    help="merge complete raw --count-logit-center shards and calibrate once, without inference")
     ev.add_argument("--shard", default="", metavar="I/N",
                     help="evaluate videos I, I+N, ... of the sorted video list (one shard per GPU)")
     ev.add_argument("--resume", action="store_true",
@@ -606,6 +726,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="v0.6 retrieval: no vocabulary/option matching and no CLIP label fallback")
     rt.add_argument("--no-clean-prior", action="store_true",
                     help="v0.7 prior text and prior-first prompt instead of the visual-first one")
+    rt.add_argument("--clip-label-queries", action="store_true",
+                    help="score frames against the question plus one short 'a photo of <label>' query per "
+                         "parsed/option-matched label (best query wins) instead of one concatenated "
+                         "question+options string, 48.3%% of which exceeds CLIP's 77-token limit. "
+                         "Measured (Qwen3-VL-8B, 512 px, debias on): sample64 +0.55 pp, held-out 100 "
+                         "videos +0.46 pp, pooled 2,444 questions +0.49 pp (+40/-28, p=0.18). Off by "
+                         "default; not part of the reported 49.21%% configuration.")
     rt.add_argument("--max-keyframes", type=int, default=128,
                     help="frames shown to the VLM per question (32 under --no-enhanced-retrieval)")
     rt.add_argument("--temporal-backbone-ratio", type=float, default=0.65,
