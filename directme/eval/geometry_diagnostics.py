@@ -2,13 +2,18 @@
 """Global geometric-consistency diagnostics for DA3 on long egocentric videos.
 
 Motivation (senior-reviewer question 1): on long sequences the per-chunk
-depth/pose estimates are stitched by *rigid chaining* (see
-``directme/mapping/pose_propagation.py`` — no overlap frames, no Umeyama, no
-loop closure), so pose / reconstruction error accumulates and directly
+depth/pose estimates are stitched chunk by chunk (see
+``directme/mapping/pose_propagation.py`` and
+``directme/geometry/chunk_alignment.py``: shared frames give every chunk the
+unit and the pose of the stream, but there is no loop closure and no global
+adjustment), so pose / reconstruction error still accumulates and directly
 degrades object association, place induction, and spatial reasoning.
 
 This tool re-runs DA3 per chunk over a video's frames (chunk size
-configurable), reproduces the exact production pose chaining, and produces:
+configurable), reproduces the production pose chaining (every chunk inferred
+again with the last ``--overlap`` frames of the chunk before and placed on
+them, as ``mapping.chunk_overlap_frames`` does; ``--overlap 0`` is the old
+chaining, each chunk pinned on one pose), and produces:
 
 Artifacts (``<out>/``)
   * ``poses.json``                     — per-frame local + world poses, chunk ids
@@ -31,7 +36,18 @@ Metrics
                                chunk k+1: direct measurement of static-structure
                                misalignment introduced at the boundary.
   3. boundary_scale_ratio    — median-depth ratio of the two frames straddling
-                               the boundary (per-chunk metric-scale drift).
+                               the boundary (per-chunk metric-scale drift);
+                               unit_stream_per_chunk — the same chunk's unit
+                               read off the shared frames (the production
+                               estimate; 1.0 with --overlap 0).
+  3b. depth_agreement         — of the pixels of the frame before a boundary,
+                               the fraction whose depth, carried into the frame
+                               after it through the world poses, agrees with
+                               that frame's own depth (within 2^0.15); the
+                               same for consecutive frames inside chunks is
+                               the noise floor. Unlike the nearest-neighbour
+                               distance this does not grow with the camera
+                               motion between the two frames.
   4. revisit_overlap_m       — same overlap metric for loop revisits (camera
                                returns within ``revisit_radius_m`` after
                                ``revisit_min_gap_s``): long-range drift.
@@ -93,6 +109,30 @@ def unproject_frame(
         idx = rng.choice(len(pts), size=max_points, replace=False)
         pts = pts[idx]
     return pts
+
+
+def depth_agreement(Ta, da: np.ndarray, Ka: np.ndarray, Tb, db: np.ndarray, Kb: np.ndarray, tau: float = 0.15) -> float:
+    """Fraction of A's valid pixels whose depth, carried into B through the world poses, is within 2^tau of B's own."""
+    h, w = da.shape
+    vs, us = np.mgrid[0:h, 0:w]
+    z = da[vs, us].astype(np.float64)
+    ok = np.isfinite(z) & (z > 0.05)
+    za = z[ok]
+    xa = np.stack([(us[ok] - Ka[0, 2]) * za / Ka[0, 0], (vs[ok] - Ka[1, 2]) * za / Ka[1, 1], za], -1)
+    Xw = (Ta.matrix[:3, :3] @ xa.T).T + Ta.matrix[:3, 3]
+    Xb = (Tb.matrix[:3, :3].T @ (Xw - Tb.matrix[:3, 3]).T).T
+    zb = Xb[:, 2]
+    front = zb > 0.05
+    zb = zb[front]
+    ui = np.round(Xb[front, 0] / zb * Kb[0, 0] + Kb[0, 2]).astype(int)
+    vi = np.round(Xb[front, 1] / zb * Kb[1, 1] + Kb[1, 2]).astype(int)
+    inside = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+    ui, vi, zb = ui[inside], vi[inside], zb[inside]
+    zs = db[vi, ui].astype(np.float64)
+    both = np.isfinite(zs) & (zs > 0.05)
+    if not both.any():
+        return float("nan")
+    return float((np.abs(np.log2(zs[both] / zb[both])) < tau).mean())
 
 
 def nn_distances_symmetric(a: np.ndarray, b: np.ndarray, max_points: int = 30000) -> np.ndarray:
@@ -240,6 +280,7 @@ def static_object_stability(graph) -> dict:
 def run_diagnostics(args) -> dict:
     import torch
     from directme.datasets.frame_paths import iter_video_frames
+    from directme.geometry.chunk_alignment import SharedFrame
     from directme.geometry.poses import SE3
     from directme.mapping.pose_propagation import ChunkPosePropagator
 
@@ -267,28 +308,50 @@ def run_diagnostics(args) -> dict:
     prev_chunk_last_output = None
     chunk_summaries: list[dict] = []
     rejected_chunks: list[tuple] = []
+    # (path, world pose, depth in stream units) of the last frames of the latest accepted chunk,
+    # and the same for its last frame, for the depth agreement across the next boundary.
+    accepted_tail: list[tuple] = []
+    prev_last_frame = None
+    boundary_agreement: list[float] = []
+    inner_agreement: list[float] = []
 
     for ci, start in enumerate(chunk_ids):
         paths = frame_paths[start:start + args.chunk_size]
         chunk_id = ci
         print(f"[diag] chunk {chunk_id + 1}/{n_chunks}: frames {start}..{start + len(paths) - 1}")
 
+        tail = accepted_tail[-args.overlap:] if args.overlap > 0 else []
         with torch.inference_mode():
-            outputs = adapter.infer(paths)
+            outputs = adapter.infer([t[0] for t in tail] + paths)
 
         local_poses = [o.pose_local for o in outputs]
-        result = propagator.propagate(chunk_id, local_poses)
+        shared = [
+            SharedFrame(world_pose=t[1], world_depth=t[2], local_pose=o.pose_local, local_depth=o.depth)
+            for t, o in zip(tail, outputs)
+        ]
+        result = propagator.propagate(chunk_id, local_poses, shared=shared)
         if not result.accepted:
             rejected_chunks.append((chunk_id, result.rejection_reason))
             prev_chunk_tail_points = None
             prev_chunk_last_output = None
+            prev_last_frame = None
             continue
+        outputs = outputs[len(tail):]  # the shared frames were placed with the chunk before
+        depth_world = [None if o.depth is None else o.depth * result.scale for o in outputs]
 
         # Per-frame bookkeeping + unprojection.
         chunk_pts_world: list[np.ndarray] = []
         depth_store: dict[str, np.ndarray] = {}
-        for j, (p, o, wp) in enumerate(zip(paths, outputs, result.world_poses)):
+        for j, (p, o, wp, dw) in enumerate(zip(paths, outputs, result.world_poses, depth_world)):
             fidx = start + j
+            if dw is not None:
+                if j > 0:
+                    inner_agreement.append(depth_agreement(
+                        result.world_poses[j - 1], depth_world[j - 1], outputs[j - 1].intrinsics,
+                        wp, dw, o.intrinsics,
+                    ))
+                elif prev_last_frame is not None:
+                    boundary_agreement.append(depth_agreement(prev_last_frame[0], prev_last_frame[1], prev_last_frame[2], wp, dw, o.intrinsics))
             poses_records.append(
                 {
                     "frame_index": fidx,
@@ -300,13 +363,13 @@ def run_diagnostics(args) -> dict:
                 }
             )
             pts_cam = unproject_frame(
-                o.depth, o.intrinsics, stride=args.point_stride,
+                dw, o.intrinsics, stride=args.point_stride,
                 max_points=args.max_points_per_frame,
             )
             pts_world = wp.transform_points(pts_cam) if len(pts_cam) else pts_cam
             chunk_pts_world.append(pts_world.astype(np.float32))
             # Downsampled depth snapshot (float16, stride 2) for later re-analysis.
-            ds = o.depth[::2, ::2].astype(np.float16)
+            ds = dw[::2, ::2].astype(np.float16)
             depth_store[f"frame_{fidx:06d}"] = ds
             depth_store[f"intrinsics_{fidx:06d}"] = o.intrinsics.astype(np.float32)
 
@@ -324,8 +387,9 @@ def run_diagnostics(args) -> dict:
                 "n_frames": len(paths),
                 "n_points": int(len(pts_cat)),
                 "median_depth_m": float(
-                    np.median(np.concatenate([o.depth.ravel() for o in outputs]))
+                    np.median(np.concatenate([d.ravel() for d in depth_world if d is not None]))
                 ),
+                "unit_stream_per_chunk": float(result.scale),
                 "path_length_m": float(
                     np.sum(
                         np.linalg.norm(
@@ -360,6 +424,8 @@ def run_diagnostics(args) -> dict:
                     "scale_ratio_tail_over_head": round(
                         float(last_depth / max(first_depth, 1e-6)), 4
                     ),
+                    "unit_stream_per_chunk": round(float(result.scale), 4),
+                    "depth_agreement": round(boundary_agreement[-1], 4) if boundary_agreement else None,
                 }
             )
 
@@ -397,6 +463,9 @@ def run_diagnostics(args) -> dict:
             "chunk_id": chunk_id,
             "median_depth_m": chunk_summaries[-1]["median_depth_m"],
         }
+        if args.overlap > 0:
+            accepted_tail = list(zip(paths, result.world_poses, depth_world))[-args.overlap:]
+        prev_last_frame = (result.world_poses[-1], depth_world[-1], outputs[-1].intrinsics)
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -516,6 +585,9 @@ def run_diagnostics(args) -> dict:
         "chunk_summaries": chunk_summaries,
         "boundary_frame_jumps": boundary_jumps,
         "boundary_overlap": boundary_metrics,
+        "overlap": args.overlap,
+        "boundary_depth_agreement": float(np.nanmedian(boundary_agreement)) if boundary_agreement else None,
+        "inner_depth_agreement": float(np.nanmedian(inner_agreement)) if inner_agreement else None,
         "revisit_overlap": revisit_metrics,
         "static_object_stability": graph_stats,
     }
@@ -533,6 +605,9 @@ def run_diagnostics(args) -> dict:
         worst = sorted(boundary_metrics, key=lambda b: -b["overlap_median_m"])[:5]
         for b in worst:
             print(f"  worst boundary {b['boundary']}: med={b['overlap_median_m']} m, p95={b['overlap_p95_m']} m, scale_ratio={b['scale_ratio_tail_over_head']}")
+    if boundary_agreement:
+        print(f"depth agreement of consecutive frames: across boundaries {np.nanmedian(boundary_agreement):.3f}, "
+              f"inside chunks {np.nanmedian(inner_agreement):.3f} (noise floor)")
     if revisit_metrics:
         for rv in revisit_metrics[:5]:
             print(f"revisit {rv['chunks']} (Δt={rv['ego_gap_s']} s): med={rv['overlap_median_m']} m, p95={rv['overlap_p95_m']} m")
@@ -551,6 +626,8 @@ def main():
     parser.add_argument("--frames_root", default="/data/ywang/dataset/SpatialMemory/data_frames_1fps")
     parser.add_argument("--out", required=True, help="output directory for artifacts")
     parser.add_argument("--chunk_size", type=int, default=60)
+    parser.add_argument("--overlap", type=int, default=3,
+                        help="frames of the chunk before inferred again with every chunk, as the production mapping does; 0 pins each chunk on one pose")
     parser.add_argument("--fps", type=float, default=1.0)
     parser.add_argument("--max_frames", type=int, default=0)
     parser.add_argument("--device", default="cuda")

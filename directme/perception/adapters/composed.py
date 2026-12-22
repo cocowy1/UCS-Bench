@@ -79,6 +79,14 @@ def _resolve_image_to_depth(
     )
 
 
+def _image_hw(path: str) -> tuple[int, int]:
+    """``(height, width)`` of an image file, from its header."""
+    from PIL import Image
+
+    with Image.open(path) as im:
+        return int(im.size[1]), int(im.size[0])
+
+
 def _release_cuda_cache(*, full: bool = False) -> None:
     """Hand cached CUDA memory back so GPU co-tenants can use it.
 
@@ -343,6 +351,11 @@ class UnifiedPerceptionBackend(PerceptionBackend):
     enable_scene_tag: bool = True
     scene_classifier: SceneClassifier = field(default_factory=RuleBasedSceneClassifier)
 
+    # ``process_chunk`` takes ``overlap_frames``: frames of the chunk before,
+    # inferred again together with this chunk for their depth and pose alone,
+    # which is how the mapping engine places the chunk on the stream.
+    sees_overlap_frames = True
+
     def _infer_depth(self, frames: list[VideoFrame], image_paths: list[str], chunk_id: int) -> list[Any]:
         """Depth/pose inference under the GPU lock, retried a few times on OOM.
 
@@ -387,20 +400,108 @@ class UnifiedPerceptionBackend(PerceptionBackend):
             )
         raise ValueError(f"Unknown depth_backend={self.depth_backend}; use da3 or scal3r")
 
-    def process_chunk(self, frames: list[VideoFrame], chunk_id: int) -> ChunkPerception:
-        if not frames:
+    def _geometry(self, depth_out: Any) -> tuple[Any, Any, SE3, float]:
+        """``(depth, intrinsics, local pose, pose confidence)`` of one depth backend output."""
+        # DA3Output: depth / intrinsics / pose_local / pose_confidence
+        # SCAL3R FramePerception: depth / intrinsics / local_pose
+        return (
+            depth_out.depth,
+            depth_out.intrinsics,
+            depth_out.pose_local if hasattr(depth_out, "pose_local") else depth_out.local_pose,
+            float(getattr(depth_out, "pose_confidence", 1.0)),
+        )
+
+    def _da3_checks(self, out):
+        if self.depth_backend != "da3" or out.depth is None or out.intrinsics is None:
+            return {}
+        h, w = out.depth.shape[:2]
+        k = np.asarray(out.intrinsics)
+        return {"da3_focal": (float(k[0, 0]) / w, float(k[1, 1]) / h),
+                "da3_metric_scale": getattr(out, "metric_scale_hint", None)}
+
+    def _shared_frame(self, frame: VideoFrame, depth_out: Any) -> FramePerception:
+        """A frame of the chunk before, with its geometry in this chunk only.
+
+        It was tracked and mapped with the chunk before, so nothing of that is
+        done again; the image is not decoded unless the depth adapter left the
+        pixel mapping to be derived from the image size.
+        """
+        depth, intrinsics, local_pose, pose_conf = self._geometry(depth_out)
+        image_to_depth = getattr(depth_out, "image_to_depth", None)
+        if image_to_depth is None and depth is not None:
+            image_to_depth = _resolve_image_to_depth(
+                depth_out, depth, _image_hw(frame.image_path), self.depth_backend  # type: ignore[arg-type]
+            )
+        return FramePerception(
+            frame=VideoFrame(
+                index=frame.index,
+                timestamp=frame.timestamp,
+                image_path=frame.image_path,
+                image=None,
+                metadata={**frame.metadata, **self._da3_checks(depth_out), "pose_confidence": pose_conf},
+            ),
+            local_pose=local_pose,
+            intrinsics=intrinsics,
+            depth=depth,
+            image_to_depth=image_to_depth,
+        )
+
+    def retry_geometry(self, chunk: ChunkPerception, n_shared: int) -> ChunkPerception | None:
+        """Retry only depth/pose. The tracker has already consumed the new images."""
+        from directme.geometry.chunk_alignment import SharedFrame, align_chunk
+
+        frames = chunk.frames
+        if self.depth_backend != "da3" or len(frames) - n_shared < 8:
+            return None
+        mid = n_shared + (len(frames) - n_shared) // 2
+
+        def infer(items):
+            src = [fp.frame for fp in items]
+            outputs = self._infer_depth(src, [f.image_path for f in src], chunk.chunk_id)
+            result = []
+            for old, out in zip(items, outputs, strict=True):
+                fp = self._shared_frame(old.frame, out)
+                if "valid_region_xyxy" in fp.frame.metadata:
+                    from directme.geometry.valid_region_mask import mask_perception
+                    fp = mask_perception(fp)
+                fp.objects, fp.scene_tag = old.objects, old.scene_tag
+                result.append(fp)
+            return result
+
+        left, right = infer(frames[:mid]), infer(frames[mid-3:])
+        shared = [SharedFrame(a.local_pose, b.local_pose, a.depth, b.depth,
+                              a.frame.metadata.get("da3_focal"), b.frame.metadata.get("da3_focal"),
+                              b.frame.metadata.get("da3_metric_scale"))
+                  for a, b in zip(left[-3:], right[:3])]
+        transform, checks = align_chunk(shared)
+        if not checks["scale_estimated"]:
+            return None
+        for fp in right[3:]:
+            fp.local_pose = transform.apply(fp.local_pose)
+            if fp.depth is not None:
+                fp.depth = fp.depth * transform.scale
+            # This part is already in the first window's units.
+            fp.frame.metadata.pop("da3_metric_scale", None)
+        return ChunkPerception(chunk.chunk_id, left + right[3:])
+
+    def process_chunk(
+        self, frames: list[VideoFrame], chunk_id: int, overlap_frames: list[VideoFrame] | None = None
+    ) -> ChunkPerception:
+        """Perceive ``frames``; ``overlap_frames`` come first in the result, with geometry only."""
+        shared = list(overlap_frames or [])
+        if not frames and not shared:
             return ChunkPerception(chunk_id=chunk_id, frames=[])
 
-        image_paths = [f.image_path for f in frames if f.image_path]
-        if len(image_paths) != len(frames):
+        image_paths = [f.image_path for f in shared + list(frames) if f.image_path]
+        if len(image_paths) != len(shared) + len(frames):
             raise ValueError("UnifiedPerceptionBackend requires every VideoFrame to have image_path set")
 
-        depth_outputs = self._infer_depth(frames, image_paths, chunk_id)
+        depth_outputs = self._infer_depth(shared + list(frames), image_paths, chunk_id)
         t_frames = time.time()
 
-        outputs: list[FramePerception] = []
+        outputs: list[FramePerception] = [self._shared_frame(f, out) for f, out in zip(shared, depth_outputs)]
 
-        for frame_idx, (frame, depth_out) in enumerate(zip(frames, depth_outputs)):
+        for frame_idx, (frame, depth_out) in enumerate(zip(frames, depth_outputs[len(shared):])):
             _wait_while_depth_forward_runs()  # let a co-tenant's depth forward have the GPU
             image = _load_image_rgb(frame.image_path)  # type: ignore[arg-type]
             if frame_idx % 8 == 7:
@@ -444,29 +545,20 @@ class UnifiedPerceptionBackend(PerceptionBackend):
             else:
                 scene_tag = None
 
-            # DA3Output: depth / intrinsics / pose_local / pose_confidence
-            # SCAL3R FramePerception: depth / intrinsics / local_pose
-            if self.depth_backend == "da3":
-                depth = depth_out.depth
-                intrinsics = depth_out.intrinsics
-                local_pose = depth_out.pose_local
-                pose_conf = float(getattr(depth_out, "pose_confidence", 1.0))
-            else:
-                depth = depth_out.depth
-                intrinsics = depth_out.intrinsics
-                local_pose = (
-                    depth_out.local_pose
-                    if hasattr(depth_out, "local_pose")
-                    else depth_out.pose_local
-                )
-                pose_conf = float(getattr(depth_out, "pose_confidence", 1.0))
+            depth, intrinsics, local_pose, pose_conf = self._geometry(depth_out)
 
+            pose_scale = getattr(depth_out, "metadata", {}).get("pose_scale")
             metadata = {
+                **self._da3_checks(depth_out),
                 "depth_backend": self.depth_backend,
                 "pose_confidence": pose_conf,
                 "low_confidence": pose_conf < self.min_pose_confidence,
                 "image_size": [int(image.shape[1]), int(image.shape[0])],
             }
+            if self.depth_backend == "scal3r" and pose_scale is not None:
+                # Gauge scale SCAL3R's block alignment put on this frame's
+                # block (see scal3r.sim3_or_se3_to_se3); kept for diagnostics.
+                metadata["pose_scale"] = float(pose_scale)
 
             outputs.append(
                 FramePerception(

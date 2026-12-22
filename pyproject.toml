@@ -84,6 +84,8 @@ include = ["directme", "directme.*"]
 exclude = ["tests*", "directme.tests*", "directme.configs*"]
 
 [tool.setuptools.package-data]
+"directme.demo.online_web" = ["*.html", "*.js", "*.css"]
+"directme.demo" = ["web/*.html", "web/*.js", "web/*.css"]
 "directme.eval" = ["sample_questions.jsonl"]
 
 [tool.pytest.ini_options]

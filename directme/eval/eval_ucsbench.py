@@ -334,7 +334,9 @@ def clip_score_paths(
                 image_feat_cache[p] = f
 
     all_feats = torch.stack([cached_feats[p] for p in valid_paths], dim=0).to(device)
-    scores = (all_feats @ text_feat.T).max(dim=1).values.tolist()
+    scores = (all_feats @ text_feat.T).max(dim=1).values.squeeze(-1).tolist()
+    if isinstance(scores, float):
+        scores = [scores]
     return valid_paths, [float(s) for s in scores]
 
 
@@ -518,6 +520,93 @@ def _is_order_question(question: str) -> bool:
         r"what order|in what sequence|first .{0,30} then)\b", q))
 
 
+# P7 event-time anchoring. Past-moment questions ("When I put down the level
+# ruler, which direction was it relative to me?") ask about the scene at the
+# event moment, but the prior renders bearings projected into the camera frame
+# at t_q — which matches the answer key on only 19-25% of them (§8). The
+# anchors below resolve the event moment from the graph itself, so the rendered
+# numbers can be swapped (not decorated — same template, same length) to the
+# observation nearest that moment.
+_EVENT_CLAUSE_RE = re.compile(
+    r"\b(?:when|while) i\b(?P<clause>[^?]*?)(?=,|$|\?)", re.IGNORECASE)
+_INTERACTION_VERB_RE = re.compile(
+    r"\b(?:put|placed?|set|dropp?ed|left|picked|took|grabbed|collected|sat|sit|used|"
+    r"opened|closed|held|carried|wore|wearing)\b", re.IGNORECASE)
+_PERCEPTION_VERB_RE = re.compile(
+    r"\b(?:saw|seen|noticed|spotted|found|passed|walked|entered|reached|turned|stopped|stood)\b",
+    re.IGNORECASE)
+_LABEL_STOPWORDS = {
+    "the", "a", "an", "my", "me", "i", "it", "its", "was", "were", "is", "are",
+    "when", "while", "and", "or", "of", "to", "in", "on", "at", "for", "with",
+    "down", "up", "first", "last", "there", "here", "that", "this",
+}
+
+
+def _label_words(label: str) -> list[str]:
+    """Content words of a graph label ("spirit/level" -> ["spirit", "level"])."""
+    words = re.split(r"[/\s_\-]+", str(label or "").lower())
+    return [w for w in words if len(w) >= 4 and w not in _LABEL_STOPWORDS]
+
+
+def _words_in_text(words: list[str], text: str) -> int:
+    """How many of the label's content words appear in ``text`` (plural-tolerant)."""
+    n = 0
+    for w in words:
+        if re.search(rf"\b{re.escape(w)}(?:s|es)?\b", text):
+            n += 1
+    return n
+
+
+def _extract_event_anchor(
+    question: str,
+    place_tags: list[str],
+) -> tuple[str, str, str] | None:
+    """Parse a past-event question into an event anchor.
+
+    Returns ``("place", tag, "mid")`` for "when I was in the kitchen"-style
+    questions (resolved against the graph's own scene tags), or
+    ``("object", label, mode)`` where mode is "interact" (handling verbs; the
+    event is the closest camera approach) or "first" (perception verbs; the
+    first sighting). ``None`` when no "when/while I ..." clause is present or
+    nothing resolves.
+    """
+    q = str(question or "")
+    m = _EVENT_CLAUSE_RE.search(q)
+    if not m:
+        return None
+    clause = m.group("clause").lower()
+    if not clause.strip():
+        return None
+
+    # Place anchor first: "when I was in/at the kitchen".
+    for tag in place_tags:
+        tag_words = [w for w in re.split(r"[/\s_\-]+", tag.lower()) if len(w) >= 4]
+        if tag_words and _words_in_text(tag_words, clause) == len(tag_words):
+            return ("place", tag, "mid")
+
+    # Object anchor: the graph label whose words appear in the event clause
+    # ("when I put down the spirit level"). Callers pass every causal label.
+    return ("object", clause, "interact" if _INTERACTION_VERB_RE.search(clause)
+            else ("first" if _PERCEPTION_VERB_RE.search(clause) else "interact"))
+
+
+def _match_event_label(clause: str, labels: list[str]) -> str | None:
+    """Pick the graph label best matching the event clause, if any."""
+    candidates = []
+    for lbl in labels:
+        words = _label_words(lbl)
+        if not words:
+            continue
+        hits = _words_in_text(words, clause)
+        # every content word of the label must appear in the clause, so a
+        # two-word label only matches when both words do (more specific wins)
+        if hits == len(words):
+            candidates.append((hits, -len(str(lbl)), lbl))
+    if not candidates:
+        return None
+    return max(candidates)[2]
+
+
 def _strip_reach_clause(nl: str) -> str:
     """Remove misleading '(within reach)' / '(out of reach)' suffixes from natural_language."""
     return re.sub(r"\s*\((?:within|out of) reach\)\s*", "", str(nl or "")).strip()
@@ -643,6 +732,11 @@ def build_directme_prior_text(
     if (enhanced or clean_prior) and ego_summary:
         sections.append(ego_summary)
 
+    # P7: when the items were re-anchored to the event moment, the headers that
+    # say "at t_q" would be lying about the numbers below them.
+    anchor_t = next((it.get("anchor_t_s") for it in spatial_items if it.get("anchor_t_s") is not None), None)
+    moment_txt = f"the remembered moment (~{float(anchor_t):.0f}s)" if anchor_t is not None else "t_q"
+
     if clean_prior:
         # v0.8b precision-gated spatial memory:
         #   - Never emit misleading "reachable=True / (within reach)" from a 10m radius
@@ -689,7 +783,7 @@ def build_directme_prior_text(
                     lk = str(it.get("label") or "").lower()
                     if lk not in best_per_lbl:
                         best_per_lbl[lk] = it
-                lines = ["Egocentric positions of matched objects at t_q (verify relative distances in the frames):"]
+                lines = [f"Egocentric positions of matched objects at {moment_txt} (verify relative distances in the frames):"]
                 for i, it in enumerate(list(best_per_lbl.values())[:6], 1):
                     seen_txt = ""
                     if it.get("first_seen_s") is not None and it.get("last_seen_s") is not None:
@@ -702,7 +796,10 @@ def build_directme_prior_text(
                 sections.append("\n".join(lines))
         elif reliable_pos:
             ordered_pos = reliable_pos
-            header = "Egocentric spatial memory relative to current camera orientation at t_q:"
+            if anchor_t is not None:
+                header = f"Egocentric spatial memory relative to your camera at {moment_txt}:"
+            else:
+                header = "Egocentric spatial memory relative to current camera orientation at t_q:"
             if node_ids:
                 # P6: node ids are assigned in first-detection order (verified
                 # 100% concordant with first-seen times), so listing the items
@@ -930,7 +1027,7 @@ def causal_video_frames(frames_root, video_uid, ts_s: float, input_fps: float = 
     fps = max(float(input_fps), 1e-6)
     return [
         p for p in iter_video_frames(frames_root, str(video_uid))
-        if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s + 0.5
+        if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s
     ]
 
 
@@ -959,6 +1056,7 @@ def retrieve_spatial_context(
     label_feat_cache: dict | None = None,
     temporal_history: bool = False,
     object_relations: bool = False,
+    event_time_anchor: bool = False,
 ):
     """Retrieve the subgraph for one question and render it as egocentric items.
 
@@ -1044,6 +1142,108 @@ def retrieve_spatial_context(
             }
         )
 
+    # P7 event-time anchoring: for past-event questions whose event moment the
+    # graph itself can pin down (a visited place, or an object's own
+    # observations), swap each item's t_q-projected bearing/distance for the
+    # one measured at the observation nearest that moment. Same template, same
+    # fields — only the numbers change; added temporal text was repeatedly
+    # null-to-negative (P0/P5/P6, NOTES §12/§13).
+    if event_time_anchor and question:
+        place_tags: list[str] = []
+        for rec in ctx.place_visit_timeline:
+            tag = str(rec.get("scene_tag") or "").strip()
+            if tag and tag.lower() != "unknown" and tag not in place_tags:
+                place_tags.append(tag)
+        anchor = _extract_event_anchor(question, place_tags)
+        event_anchor_t: float | None = None
+        if anchor:
+            kind, value, mode = anchor
+            if kind == "place":
+                # contiguous runs of the tag, clipped causally; the last run
+                # before t_q is the visit the question is about
+                rows = sorted(
+                    (float(r.get("timestamp", 0.0)), str(r.get("scene_tag") or "").strip().lower())
+                    for r in ctx.place_visit_timeline
+                    if float(r.get("timestamp", 0.0)) <= ts_s
+                )
+                runs, cur = [], []
+                for t, tag in rows:
+                    if tag == value.lower():
+                        cur.append(t)
+                    elif cur:
+                        runs.append(cur)
+                        cur = []
+                if cur:
+                    runs.append(cur)
+                if runs:
+                    run = runs[-1]
+                    event_anchor_t = 0.5 * (run[0] + run[-1])
+            else:
+                causal_labels = sorted({
+                    n.semantic_label for n in graph.nodes.values()
+                    if n.semantic_label and (
+                        not strict_causal
+                        or (n.first_seen is not None and float(n.first_seen) <= ts_s)
+                    )
+                })
+                lbl = _match_event_label(value, causal_labels)
+                if lbl is None and mode == "interact" and has_positive_match(ctx):
+                    # v20 names objects loosely ("spirit level" vs the graph's
+                    # "Tape Measure/Ruler"), so lexical anchoring misses most
+                    # targets. Retrieval already resolved the target through
+                    # option- and CLIP-matching — borrow its best positive
+                    # label; the anchor only needs to supply the *when*.
+                    # Interaction verbs only: "when I put down / was stirring
+                    # the X" ties the event to X's handling time, while a
+                    # perception verb ("when I walked out of the room") names
+                    # no object — the retrieved label would be a guess.
+                    for it in ctx.items:
+                        if it.match_type != "fallback" and it.node.semantic_label:
+                            lbl = str(it.node.semantic_label)
+                            break
+                if lbl:
+                    obs_pts: list[tuple[float, float]] = []
+                    for n in graph.nodes.values():
+                        if n.semantic_label != lbl:
+                            continue
+                        for o in n.observations:
+                            t_o = float(o.timestamp)
+                            if strict_causal and t_o > ts_s:
+                                continue
+                            pc = getattr(o, "p_cam", None)
+                            if pc is not None:
+                                obs_pts.append((t_o, (pc[0] ** 2 + pc[1] ** 2 + pc[2] ** 2) ** 0.5))
+                    if obs_pts:
+                        if mode == "first":
+                            event_anchor_t = min(t for t, _ in obs_pts)
+                        else:  # interact: handling moment = closest camera approach
+                            event_anchor_t = min(obs_pts, key=lambda p: p[1])[0]
+        if event_anchor_t is not None:
+            from directme.retrieval.egocentric import compute_ego_relation
+
+            node_by_id = {it.node.node_id: it.node for it in ctx.items}
+            for s in spatial_items:
+                node = node_by_id.get(s.get("node_id"))
+                best = None
+                if node is not None:
+                    for o in node.observations:
+                        t_o = float(o.timestamp)
+                        if strict_causal and t_o > ts_s:
+                            continue
+                        pc = getattr(o, "p_cam", None)
+                        if pc is None:
+                            continue
+                        if best is None or abs(t_o - event_anchor_t) < abs(best[0] - event_anchor_t):
+                            best = (t_o, pc)
+                if best is not None:
+                    ego = compute_ego_relation(
+                        best[1], reachable_radius_m=reachable_radius_m, language=lang)
+                    s["relation"] = ego.relation
+                    s["distance_m"] = ego.distance_m
+                    s["reachable"] = ego.reachable
+                    s["natural_language"] = ego.natural_language
+                s["anchor_t_s"] = round(event_anchor_t, 1)
+
     # P0 temporal history: the class's bearing at up to 4 of its observation
     # times, aggregated over every retrieved track of that label (tracking
     # fragments one physical object into many 1-observation nodes, so a
@@ -1107,6 +1307,29 @@ def retrieve_spatial_context(
             for s in spatial_items:
                 s["graph_relations"] = graph_relations
     return ctx, spatial_items
+
+
+def empty_spatial_context(
+    graph,
+    question: str,
+    intent,
+    current_pose,
+    ts_s: float,
+    *,
+    strict_causal: bool = True,
+):
+    """No object retrieval: ``(ctx, [])`` holding only the causal ego/place timelines.
+
+    The counting bypass (``count_retrieval_bypass``) answers a counting question
+    from the chronological frames. The prior therefore keeps the ego trajectory
+    summary and has no object lines, and the frame budget has no graph
+    keyframes — ``select_hybrid_frames`` fills it with CLIP-reranked causal
+    frames, as it already does for a zero-retrieval question.
+    """
+    from directme.retrieval.retriever import GraphRetriever
+
+    retriever = GraphRetriever(graph, strict_causal=strict_causal)
+    return retriever.empty_context(question, current_pose, intent, as_of_timestamp=ts_s), []
 
 
 def build_question_prior(
@@ -1350,6 +1573,8 @@ def prepare_question_evidence(
     object_relations: bool = False,
     discovery_order: bool = False,
     node_ids: bool = False,
+    event_time_anchor: bool = False,
+    count_retrieval_bypass: bool = False,
 ) -> dict[str, Any]:
     """Everything the VLM needs for one multiple-choice question except generation.
 
@@ -1358,7 +1583,8 @@ def prepare_question_evidence(
     selection and the prompt, so the two cannot drift apart. ``item`` needs
     ``question``, ``options`` (letter -> text), ``question_timestamps`` and
     ``video_uid``. Returns the prompt, the frame paths in the order they must
-    be shown, and the retrieval telemetry.
+    be shown, and the retrieval telemetry. With ``count_retrieval_bypass`` a
+    counting question skips the object retrieval (see ``empty_spatial_context``).
     """
     from directme.retrieval.pose_lookup import pose_from_graph_timeline
     from directme.retrieval.query_parser import parse_query
@@ -1372,18 +1598,27 @@ def prepare_question_evidence(
     ts_s = _ts_sec(item["question_timestamps"])
 
     current_pose = pose_from_graph_timeline(graph, timestamp=ts_s)
-    ctx, spatial_items = retrieve_spatial_context(
-        graph, question, options_plain, ts_s, current_pose,
-        lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
-        strict_causal=strict_causal, soft_scoring=soft_scoring,
-        enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
-        clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
-        label_feat_cache=label_feat_cache,
-        temporal_history=temporal_history,
-        object_relations=object_relations,
-    )
-
     intent = parse_query(question, language=lang)
+    # Counting bypass: answer from the chronological frames alone. Only the
+    # object retrieval is skipped; see empty_spatial_context.
+    count_bypass = count_retrieval_bypass and intent.wants_count
+    if count_bypass:
+        ctx, spatial_items = empty_spatial_context(
+            graph, question, intent, current_pose, ts_s, strict_causal=strict_causal)
+    else:
+        ctx, spatial_items = retrieve_spatial_context(
+            graph, question, options_plain, ts_s, current_pose,
+            lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
+            strict_causal=strict_causal, soft_scoring=soft_scoring,
+            enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
+            clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+            label_feat_cache=label_feat_cache,
+            temporal_history=temporal_history,
+            object_relations=object_relations,
+            # counting questions render appearance windows, not bearings — no swap
+            event_time_anchor=event_time_anchor and not intent.wants_count,
+        )
+
     prior_text, bearing_first = build_question_prior(
         question, spatial_items, ctx,
         wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
@@ -1435,6 +1670,12 @@ def prepare_question_evidence(
             "total count by extrapolating that rhythm."
         )
 
+    # A bypassed question is not a zero-retrieval failure: nothing was retrieved
+    # on purpose, so it is reported under its own flag.
+    zero_retrieval = False
+    if not count_bypass:
+        zero_retrieval = (not has_positive_match(ctx)) if enhanced_retrieval else (ctx.count == 0)
+
     prompt = build_mc_prompt_with_prior(
         question=question,
         options=options,
@@ -1457,7 +1698,8 @@ def prepare_question_evidence(
         "num_keyframes":       len(selected_paths),
         "num_graph_keyframes": n_graph_keyframes,
         "num_fallback_keyframes": n_fallback_keyframes,
-        "zero_retrieval":      (not has_positive_match(ctx)) if enhanced_retrieval else (ctx.count == 0),
+        "zero_retrieval":      zero_retrieval,
+        "count_bypass":        count_bypass,
         "matched_count":       ctx.count,
         "reachable_count":     ctx.reachable_count,
         "intent": {
@@ -1507,6 +1749,8 @@ def run_query(
     object_relations: bool = False,
     discovery_order: bool = False,
     node_ids: bool = False,
+    event_time_anchor: bool = False,
+    count_retrieval_bypass: bool = False,
 ) -> dict[str, Any]:
     """Run the full retrieve-render-generate flow for a single UCS-Bench QA entry.
 
@@ -1567,16 +1811,24 @@ def run_query(
     img_cache = item.get("_clip_img_cache")
     lbl_cache = item.get("_clip_lbl_cache")
 
-    ctx, spatial_items = retrieve_spatial_context(
-        dm.graph, question, options_plain, ts_s, current_pose,
-        lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
-        strict_causal=strict_causal, soft_scoring=soft_scoring,
-        enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
-        clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
-        label_feat_cache=lbl_cache,
-        temporal_history=temporal_history,
-        object_relations=object_relations,
-    )
+    # Counting bypass: answer from the chronological frames alone (same branch
+    # as prepare_question_evidence); see empty_spatial_context.
+    count_bypass = count_retrieval_bypass and intent.wants_count
+    if count_bypass:
+        ctx, spatial_items = empty_spatial_context(
+            dm.graph, question, intent, current_pose, ts_s, strict_causal=strict_causal)
+    else:
+        ctx, spatial_items = retrieve_spatial_context(
+            dm.graph, question, options_plain, ts_s, current_pose,
+            lang=lang, top_k=top_k, reachable_radius_m=reachable_radius_m,
+            strict_causal=strict_causal, soft_scoring=soft_scoring,
+            enhanced_retrieval=enhanced_retrieval, semantic_label_sim=semantic_label_sim,
+            clip_model=clip_model, clip_processor=clip_processor, clip_device=clip_device,
+            label_feat_cache=lbl_cache,
+            temporal_history=temporal_history,
+            object_relations=object_relations,
+            event_time_anchor=event_time_anchor and not intent.wants_count,
+        )
     # Zero positive graph nodes after lexical and CLIP-semantic matching.
     has_positive = has_positive_match(ctx)
 
@@ -1606,7 +1858,7 @@ def run_query(
         image_size_override: int | None = None
         counting_extra_rule: str = ""
 
-        if qct_specialist and intent.wants_count:
+        if qct_specialist and intent.wants_count and not count_bypass:
             from directme.retrieval.counting import (
                 annotate_image_with_cluster_boxes,
                 classify_count_question,
@@ -1624,7 +1876,7 @@ def run_query(
                 all_frames = iter_video_frames(frames_root, str(video_uid))
                 causal_frames = [
                     p for p in all_frames
-                    if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s + 0.5
+                    if (idx := _frame_index_from_path(p)) is not None and idx / fps <= ts_s
                 ]
 
             clusters, frame_to_marks = ([], {})
@@ -1886,6 +2138,11 @@ def run_query(
     is_correct: bool | None = (
         predicted_label == answer_label if (predicted_label and answer_label) else None
     )
+    # A bypassed question is not a zero-retrieval failure: nothing was retrieved
+    # on purpose, so it is reported under its own flag.
+    zero_retrieval = False
+    if not count_bypass:
+        zero_retrieval = (not has_positive) if enhanced_retrieval else (ctx.count == 0)
 
     return {
         "qid":             item.get("qid") or item.get("q_id"),
@@ -1900,7 +2157,8 @@ def run_query(
         "num_keyframes": len(keyframe_images) if options else 0,
         "num_graph_keyframes": n_graph_keyframes if options else 0,
         "num_fallback_keyframes": n_fallback_keyframes if options else 0,
-        "zero_retrieval": (not has_positive) if enhanced_retrieval else (ctx.count == 0),
+        "zero_retrieval":   zero_retrieval,
+        "count_bypass":     count_bypass if options else False,
 
         "intent": {
             "labels":             intent.labels,
@@ -2009,6 +2267,8 @@ def run_batch(
     object_relations: bool = False,
     discovery_order: bool = False,
     node_ids: bool = False,
+    event_time_anchor: bool = False,
+    count_retrieval_bypass: bool = False,
 ) -> list[dict[str, Any]]:
     from collections import defaultdict
 
@@ -2047,6 +2307,8 @@ def run_batch(
                 object_relations=object_relations,
                 discovery_order=discovery_order,
                 node_ids=node_ids,
+                event_time_anchor=event_time_anchor,
+                count_retrieval_bypass=count_retrieval_bypass,
             )
             results.append(result)
             _print_result(result, verbose=verbose)
@@ -2181,7 +2443,7 @@ def load_qa_items_from_dir(qa_dir: str) -> Dict[str, List[QAItem]]:
 
             if not uid:
                 continue
-            
+
 
             ans_label = item.get("answer_label", "")
             if not ans_label and "answer" in item:
@@ -2202,14 +2464,14 @@ def load_qa_items_from_dir(qa_dir: str) -> Dict[str, List[QAItem]]:
             # (Optional) keep the original uid for debugging: attach it as a dynamic field on qa
             # qa.raw_video_uid = raw_uid
 
-            uid2files.setdefault(uid, set()).add(base)  
+            uid2files.setdefault(uid, set()).add(base)
             video2qas.setdefault(uid, []).append(qa)
 
     # ✅ Print which uids come from multiple files (the root cause of the merging)
     merged = {u: sorted(list(fs)) for u, fs in uid2files.items() if len(fs) > 1}
     print(f"[INFO] Unique videos (uids): {len(uid2files)}")
     print(f"[INFO] UIDs merged from multiple JSON files: {len(merged)}")
-    
+
     for uid in video2qas:
         video2qas[uid].sort(key=lambda x: x.question_timestamp)
 
@@ -2452,6 +2714,12 @@ def main():
                              "node ids (ids are assigned in first-detection order, verified concordant "
                              "with first-seen times), so any ordering question can read discovery order "
                              "directly. Untested; off by default.")
+    parser.add_argument("--event_time_anchor", action="store_true",
+                        help="P7 (experimental): on past-event questions whose moment the graph can pin "
+                             "down (a visited place, or an object's own observations), render the prior's "
+                             "bearings/distances from the observation nearest that moment instead of the "
+                             "t_q projection. Same template, only the numbers change. Untested; off by "
+                             "default.")
     parser.add_argument("--clip_label_queries", action="store_true",
                         help="Score CLIP frame reranking against the question plus one short 'a photo of "
                              "<label>' query per parsed/option-matched label (best query wins) instead of "
@@ -2471,6 +2739,20 @@ def main():
                              "p<1e-4, every row corrected with parameters fitted on videos it does not "
                              "belong to), benchmark 48.02%% -> 49.25%%. Zero extra forward passes. Needs a "
                              "generator with single-token A..E (Qwen3-VL); off by default.")
+    parser.add_argument("--count_retrieval_bypass", action="store_true",
+                        help="Counting questions (the parser's wants_count gate) skip the object retrieval and are "
+                             "answered from the chronological frames: recent anchors + temporal backbone + "
+                             "CLIP-reranked fill, no graph keyframes and no appearance windows; the prior keeps "
+                             "the ego trajectory summary. Measured on UCS-Bench v20 (Qwen3-VL-8B, the 2245 "
+                             "counting questions, debias refitted over the whole run on both sides): COUNT "
+                             "40.85%% -> 40.45%% (-0.40pp, 74/65, McNemar p=0.50), benchmark 49.26%% -> "
+                             "49.15%%; before any debias 36.26%% -> 35.68%% (-0.58pp, p=0.27). The graph "
+                             "keyframes are what helps: without them the 1162 questions that were shown them "
+                             "lose 1.46pp, the Object Category Recall counting questions 5.16pp (p=0.008). "
+                             "Zero-retrieval counting questions scoring above matched ones is a property of "
+                             "those questions, not a gain this switch unlocks. Exclusive with "
+                             "--qct_specialist, which clusters the retrieved nodes. Off by default; not part "
+                             "of the reported configuration.")
 
     parser.add_argument("--max_new_tokens", type=int, default=32)
     parser.add_argument("--max_image_size", type=int, default=512)
@@ -2511,6 +2793,8 @@ def main():
         if args.mode != "qwen":
             parser.error("--count_logit_center requires --mode qwen")
         args.count_letter_debias = True
+    if args.count_retrieval_bypass and args.qct_specialist:
+        parser.error("--count_retrieval_bypass skips the retrieval that --qct_specialist clusters; pass one of the two")
     clip_device = "cuda" if torch.cuda.is_available() else "cpu"
     clip_model, clip_processor = load_clip(
         "/data/ywang/my_projects/VideoUnderstanding/Directme/ckpts/clip-vit-base-patch32",
@@ -2618,6 +2902,8 @@ def main():
             object_relations=args.prompt_object_relations,
             discovery_order=args.prompt_discovery_order,
             node_ids=args.prompt_node_ids,
+            event_time_anchor=args.event_time_anchor,
+            count_retrieval_bypass=args.count_retrieval_bypass,
         )
 
         qa_by_qid = {qa.qid: qa for qa in qa_items}
@@ -2656,6 +2942,7 @@ def main():
                 "num_graph_keyframes": result.get("num_graph_keyframes", 0),
                 "num_fallback_keyframes": result.get("num_fallback_keyframes", 0),
                 "zero_retrieval": result.get("zero_retrieval", False),
+                "count_bypass": result.get("count_bypass", False),
                 "spatial_items": result.get("spatial_items", []),
                 "graph_json": graph_json,
                 "letter_logits": result.get("letter_logits"),
@@ -2733,9 +3020,9 @@ def main():
             "soft_scoring": not args.no_soft_scoring,
             "min_keyframes": args.min_keyframes,
             "frame_fallback": not args.no_frame_fallback,
+            "count_retrieval_bypass": args.count_retrieval_bypass,
             "count_letter_debias": args.count_letter_debias,
             "count_logit_center": args.count_logit_center,
-            "clip_label_queries": args.clip_label_queries,
         },
     }
 

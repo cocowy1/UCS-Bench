@@ -23,7 +23,9 @@ mapping:
   semantic_embedding_min_similarity: 0.30
   track_match_max_gap_frames: 5
   track_match_max_jump_m: 2.0
+  reject_disjoint_tracks: true
   max_per_frame_jump_m: 5.0
+  valid_region_mask: false  # exclude RGB padding from depth geometry
   place_radius_m: 3.0
   place_min_members: 1
 

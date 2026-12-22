@@ -68,6 +68,23 @@ class Scal3RChunkOutput:
 
 
 @dataclass
+class Scal3RResultIndex:
+    """Everything of a SCAL3R result directory except the depth maps.
+
+    Frame ``i`` is the ``i``-th input image in SCAL3R's sorted input order.
+    ``depth_files`` is ``None`` when the result has no ``depths/`` directory.
+    """
+
+    n_frames: int
+    poses: list[SE3]
+    scales: list[float]
+    confidences: list[float]
+    intrinsics: list[np.ndarray] | None
+    depth_files: list[Path] | None
+    result_dir: Path
+
+
+@dataclass
 class Scal3RFrameOutput:
     """Single-frame depth+pose record returned by :class:`Scal3RDepthPoseAdapter`."""
 
@@ -281,12 +298,17 @@ def _read_depth(path: Path) -> np.ndarray:
     return arr
 
 
-def _read_depth_dir(depth_dir: Path) -> list[np.ndarray] | None:
+def _list_depth_dir(depth_dir: Path) -> list[Path] | None:
     if not depth_dir.is_dir():
         return None
     depth_files = [p for p in depth_dir.iterdir() if p.suffix.lower() in _DEPTH_SUFFIXES]
     depth_files.sort(key=_numeric_sort_key)
-    if not depth_files:
+    return depth_files or None
+
+
+def _read_depth_dir(depth_dir: Path) -> list[np.ndarray] | None:
+    depth_files = _list_depth_dir(depth_dir)
+    if depth_files is None:
         return None
     return [_read_depth(p) for p in depth_files]
 
@@ -414,6 +436,13 @@ class Scal3ROutputReader:
             depths/              # optional, 000000.exr / .npy / .npz / image
 
     The returned poses are DirectMe-compatible ``T_local_from_camera`` matrices.
+
+    ``mat.txt`` is indexed by SCAL3R's input order (file name), so a result
+    directory that covers a whole sequence can also be consumed piecewise:
+    :meth:`read_frames` returns the records of the requested frame indices.
+    The small per-file parts (poses, intrinsics) are cached per directory so
+    that reading a long result chunk by chunk does not re-parse them; depth
+    maps are only loaded for the frames that are asked for.
     """
 
     def __init__(
@@ -428,40 +457,85 @@ class Scal3ROutputReader:
         self.confidence_filename = confidence_filename
         self.intrinsics_filename = intrinsics_filename
         self.normalize_pose_scale = normalize_pose_scale
+        self._index_cache: dict[str, Scal3RResultIndex] = {}
 
-    def read(self, result_dir: str | Path, *, expected_frames: int | None = None) -> Scal3RChunkOutput:
+    def index(self, result_dir: str | Path) -> Scal3RResultIndex:
+        """Per-frame poses / intrinsics / depth file paths of a result directory."""
         result_path = Path(result_dir)
+        key = str(result_path.resolve())
+        cached = self._index_cache.get(key)
+        if cached is not None:
+            return cached
+
         poses, scales = _read_mat_txt(
             result_path / "mat.txt",
             normalize_scale=self.normalize_pose_scale,
         )
         n = len(poses)
-        if expected_frames is not None and n != expected_frames:
-            raise ValueError(
-                f"SCAL3R result contains {n} poses but {expected_frames} frames were expected"
-            )
-
-        pose_confidences = _read_confidence_file(result_path / self.confidence_filename, n)
-
         intrinsics = _read_intrinsics(result_path / self.intrinsics_filename)
         if intrinsics is not None and len(intrinsics) != n:
             raise ValueError(f"intrinsics count ({len(intrinsics)}) != pose count ({n})")
+        depth_files = _list_depth_dir(result_path / self.depth_subdir)
+        if depth_files is not None and len(depth_files) != n:
+            raise ValueError(f"depth count ({len(depth_files)}) != pose count ({n})")
 
-        depth_maps = _read_depth_dir(result_path / self.depth_subdir)
-        if depth_maps is not None and len(depth_maps) != n:
-            raise ValueError(f"depth count ({len(depth_maps)}) != pose count ({n})")
+        index = Scal3RResultIndex(
+            n_frames=n,
+            poses=poses,
+            scales=scales,
+            confidences=_read_confidence_file(result_path / self.confidence_filename, n),
+            intrinsics=intrinsics,
+            depth_files=depth_files,
+            result_dir=result_path,
+        )
+        self._index_cache[key] = index
+        return index
+
+    def read(self, result_dir: str | Path, *, expected_frames: int | None = None) -> Scal3RChunkOutput:
+        """Read every frame of a result directory, in SCAL3R's input order."""
+        index = self.index(result_dir)
+        if expected_frames is not None and index.n_frames != expected_frames:
+            raise ValueError(
+                f"SCAL3R result contains {index.n_frames} poses but {expected_frames} frames were expected"
+            )
+        return self.read_frames(result_dir, range(index.n_frames))
+
+    def read_frames(
+        self, result_dir: str | Path, frame_indices: Sequence[int], *, expected_total: int | None = None
+    ) -> Scal3RChunkOutput:
+        """Read the records of ``frame_indices`` (positions in SCAL3R's input order).
+
+        ``expected_total`` checks the size of the whole result rather than the
+        number of frames requested, for callers that consume it in chunks.
+        """
+        index = self.index(result_dir)
+        if expected_total is not None and index.n_frames != expected_total:
+            raise ValueError(
+                f"SCAL3R result contains {index.n_frames} poses but {expected_total} frames were expected"
+            )
+        indices = [int(i) for i in frame_indices]
+        bad = [i for i in indices if not 0 <= i < index.n_frames]
+        if bad:
+            raise ValueError(
+                f"frame indices {bad[:5]} are outside the SCAL3R result ({index.n_frames} frames)"
+            )
+
+        depth_maps = None
+        if index.depth_files is not None:
+            depth_maps = [_read_depth(index.depth_files[i]) for i in indices]
 
         return Scal3RChunkOutput(
-            poses_local=poses,
-            pose_confidences=pose_confidences,
+            poses_local=[index.poses[i] for i in indices],
+            pose_confidences=[index.confidences[i] for i in indices],
             depth_maps=depth_maps,
-            intrinsics=intrinsics,
-            pose_scales=scales,
+            intrinsics=None if index.intrinsics is None else [index.intrinsics[i] for i in indices],
+            pose_scales=[index.scales[i] for i in indices],
             metadata={
                 "source": "scal3r",
-                "result_dir": str(result_path),
+                "result_dir": str(index.result_dir),
                 "has_depth": depth_maps is not None,
-                "has_intrinsics": intrinsics is not None,
+                "has_intrinsics": index.intrinsics is not None,
+                "n_frames_total": index.n_frames,
             },
         )
 
@@ -578,7 +652,10 @@ class Scal3RDepthPoseAdapter:
 
         precomputed_dir = self._precomputed_dir_for_chunk(chunk_id)
         if precomputed_dir is not None:
-            chunk_output = self.reader.read(precomputed_dir, expected_frames=len(frames))
+            # A precomputed result is indexed by position in SCAL3R's input
+            # order, which is VideoFrame.index, so one result directory can be
+            # consumed in any chunking; only the requested frames' depths load.
+            chunk_output = self.reader.read_frames(precomputed_dir, [f.index for f in frames])
             return self._to_frame_outputs(chunk_output, [_frame_image_size(f) for f in frames])
 
         base_tmp: tempfile.TemporaryDirectory[str] | None = None

@@ -45,7 +45,7 @@ python -m directme.demo --mode rule --interactive
 from __future__ import annotations
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # Force GPU 0 so the default auto selection does not pick the wrong GPU
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")  # Respect the caller's GPU allocation.
 import argparse
 import json
 import re

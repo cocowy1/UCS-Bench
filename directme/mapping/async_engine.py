@@ -91,6 +91,7 @@ class AsyncIncrementalMapper:
     skip_already_committed: bool = True
     on_chunk_committed: Callable[[int, list[MappingEvent]], Awaitable[None]] | None = None
     swallow_chunk_failures: bool = True
+    on_chunk_rejected: Callable[[int, str], Awaitable[None]] | None = None
 
     # Runtime state
     queue: asyncio.Queue = field(init=False)
@@ -197,6 +198,16 @@ class AsyncIncrementalMapper:
             )
             if not self.swallow_chunk_failures:
                 raise
+            return
+
+        reports = getattr(self.engine, "chunk_reports", None)
+        if reports and not reports[-1].accepted:
+            reason = reports[-1].rejection_reason or "invalid geometry"
+            self.failed_chunks.append(FailedChunkRecord(
+                chunk_id=chunk_id, n_frames=len(frames), error_type="GeometryRejected",
+                error_message=reason, first_frame_index=first.index, first_frame_timestamp=first.timestamp))
+            if self.on_chunk_rejected:
+                await self.on_chunk_rejected(chunk_id, reason)
             return
 
         self.events.extend(chunk_events)

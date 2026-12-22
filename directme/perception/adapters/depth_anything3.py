@@ -90,6 +90,23 @@ class DA3Output:
     pose_confidence: float           # mean depth confidence as a proxy
     image_to_depth: np.ndarray | None = None  # (3, 3) image pixels -> depth pixels
 
+    metric_scale_hint: float | None = None
+
+
+def _metric_scale_hint(raw, depth, intrinsics):
+    """Robust chunk-level check against DA3's monocular branch, before its in-place scaling."""
+    sampled = depth[:, ::8, ::8]
+    if raw is None or raw.shape != sampled.shape:
+        return None
+    # Same conversion as DA3 utils.alignment.apply_metric_scaling.
+    focal = (intrinsics[:, 0, 0] + intrinsics[:, 1, 1]) / 2
+    ratios = []
+    for mono, z, f in zip(raw, sampled, focal):
+        valid = np.isfinite(mono) & np.isfinite(z) & (mono > 0) & (z > 0)
+        if valid.sum() >= 100 and np.isfinite(f) and f > 0:
+            ratios.append(float(np.median(mono[valid] / z[valid])) * float(f) / 300)
+    return float(np.median(ratios)) if len(ratios) >= max(3, len(depth) // 2) else None
+
 
 class DepthAnything3Adapter:
     """Run DA3 on a list of image paths and return per-frame depth + pose.
@@ -137,20 +154,34 @@ class DepthAnything3Adapter:
 
         self.model = DepthAnything3.from_pretrained(model_id).to(self.device).eval()
 
-        
+
     def infer(self, image_paths: list[str | Path]) -> list[DA3Output]:
         if not image_paths:
             return []
 
         import torch
 
-        with torch.inference_mode():
-            prediction = self.model.inference(
-                [str(p) for p in image_paths],
-                use_ray_pose=self.use_ray_pose,
-                process_res=self.process_res,
-                ref_view_strategy=self.ref_view_strategy,
-            )
+        raw = None
+
+        def capture_metric(module, inputs, output):
+            nonlocal raw
+            z = getattr(output, "depth", None)
+            if z is not None and z.ndim == 4 and z.shape[0] == 1:
+                raw = z[0, :, ::8, ::8].detach().float().cpu().numpy().copy()
+
+        branch = getattr(getattr(self.model, "model", None), "da3_metric", None)
+        hook = branch.register_forward_hook(capture_metric) if branch is not None else None
+        try:
+            with torch.inference_mode():
+                prediction = self.model.inference(
+                    [str(p) for p in image_paths],
+                    use_ray_pose=self.use_ray_pose,
+                    process_res=self.process_res,
+                    ref_view_strategy=self.ref_view_strategy,
+                )
+        finally:
+            if hook is not None:
+                hook.remove()
 
         depth = np.asarray(prediction.depth, dtype=np.float32)
         conf = (
@@ -161,12 +192,14 @@ class DepthAnything3Adapter:
         extrinsics = np.asarray(prediction.extrinsics, dtype=np.float32)
         intrinsics = np.asarray(prediction.intrinsics, dtype=np.float32)
 
+        hint = _metric_scale_hint(raw, depth, intrinsics)
         outputs: list[DA3Output] = []
         for i in range(depth.shape[0]):
             pose_local = w2c_3x4_to_T_world_from_camera(extrinsics[i])
             mean_conf = float(conf[i].mean()) if conf is not None else 1.0
             outputs.append(
                 DA3Output(
+                    metric_scale_hint=hint,
                     depth=depth[i],
                     confidence=conf[i] if conf is not None else None,
                     intrinsics=intrinsics[i],
@@ -340,7 +373,7 @@ def test_da3_on_spatialmemory_frames(
     print(f"[INFO] Selected frame dir: {frame_dir}")
     print(f"[INFO] Total frames in dir: {len(all_images)}")
     print(f"[INFO] Test frames: {len(image_paths)}")
-    
+
     for p in image_paths[:5]:
         print(f"  - {p}")
     if len(image_paths) > 5:
@@ -396,7 +429,7 @@ def _test_pose_conversion() -> None:
     assert np.allclose(pose.translation, expected_translation, atol=1e-6)
 
     print("[OK] w2c_3x4_to_T_world_from_camera conversion test passed.")
-    
+
 def _main() -> int:
     import argparse
 

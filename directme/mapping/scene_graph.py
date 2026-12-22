@@ -316,7 +316,7 @@ class EntityNode:
             self.keyframes = selector.selected
 
         self.observations.append(obs)
-        if len(self.observations) > max_observations:
+        if max_observations > 0 and len(self.observations) > max_observations:
             self.observations = self.observations[-max_observations:]
 
         # Effective alpha: scaled by pose confidence.
@@ -403,6 +403,7 @@ class SceneGraph:
     place_nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     _next_id: int = 1
+    reject_disjoint_tracks: bool = False
 
     def _new_node_id(self) -> str:
         node_id = f"entity_{self._next_id:03d}"
@@ -414,6 +415,40 @@ class SceneGraph:
             label, default=self.merge_threshold_m, overrides=self.label_merge_thresholds_m
         )
 
+    @staticmethod
+    def _same_frame_conflict(node, frame_index, track_id, box) -> bool:
+        """A separated detection with a different track needs its own node."""
+        if frame_index is None or not track_id or box is None:
+            return False
+        x, y, r, b = box
+        if not (x < r and y < b):
+            return False
+        for obs in reversed(node.observations):
+            if obs.frame_index != frame_index or not obs.track_id or obs.track_id == track_id:
+                continue
+            if obs.bbox_xyxy is None:
+                continue
+            u, v, right, bottom = obs.bbox_xyxy
+            if u < right and v < bottom and (
+                max(x, u) >= min(r, right) or max(y, v) >= min(b, bottom)
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _continuous_box(node, frame_index, track_id, box) -> bool:
+        """Require adjacent frames and IoU >= 0.5 before relaxing the 3D gate."""
+        if frame_index is None or box is None:
+            return False
+        previous = next((o for o in reversed(node.observations) if o.track_id == track_id), None)
+        if previous is None or previous.frame_index + 1 != frame_index or previous.bbox_xyxy is None:
+            return False
+        x, y, r, b = box
+        u, v, right, bottom = previous.bbox_xyxy
+        area = max(0, min(r, right) - max(x, u)) * max(0, min(b, bottom) - max(y, v))
+        union = (r - x) * (b - y) + (right - u) * (bottom - v) - area
+        return area > 0 and area >= 0.5 * union
+
     def _find_match(
         self,
         label: str,
@@ -422,6 +457,7 @@ class SceneGraph:
         track_id: str | None = None,
         timestamp: float | None = None,
         frame_index: int | None = None,
+        bbox_xyxy: tuple[float, float, float, float] | None = None,
     ) -> tuple[EntityNode | None, float]:
         attributes = attributes or {}
         color = normalize_color_name(str(attributes.get("color"))) if attributes.get("color") else None
@@ -436,11 +472,34 @@ class SceneGraph:
         # only when the object is explicitly movable and the observation is
         # temporally continuous with the node's last observation.
         if track_id:
-            for node in self.nodes.values():
-                if track_id not in node.track_ids or not _semantic_compatible(label, node.semantic_label):
+            candidates = (
+                node for node in self.nodes.values()
+                if track_id in node.track_ids and _semantic_compatible(label, node.semantic_label)
+            )
+            if self.reject_disjoint_tracks:
+                # Several nodes can share a historical tracker ID. Prefer its
+                # latest observation, before checking the distance gates below.
+                candidates = sorted(
+                    candidates,
+                    key=lambda n: next(
+                        (o.frame_index for o in reversed(n.observations) if o.track_id == track_id),
+                        -1,
+                    ),
+                    reverse=True,
+                )
+            for node in candidates:
+                if self.reject_disjoint_tracks and self._same_frame_conflict(
+                    node, frame_index, track_id, bbox_xyxy
+                ):
                     continue
                 dist = float(np.linalg.norm(node.p_world - p_world))
                 if dist <= threshold:
+                    return node, dist
+                if (
+                    self.reject_disjoint_tracks
+                    and dist <= min(2 * threshold, self.track_match_max_jump_m)
+                    and self._continuous_box(node, frame_index, track_id, bbox_xyxy)
+                ):
                     return node, dist
 
                 last_obs = node.observations[-1] if node.observations else None
@@ -461,6 +520,10 @@ class SceneGraph:
         best_dist = math.inf
         for node in self.nodes.values():
             if not _semantic_compatible(label, node.semantic_label):
+                continue
+            if self.reject_disjoint_tracks and self._same_frame_conflict(
+                node, frame_index, track_id, bbox_xyxy
+            ):
                 continue
             node_color = normalize_color_name(str(node.attributes.get("color"))) if node.attributes.get("color") else None
             if color and node_color and color != node_color:
@@ -524,6 +587,7 @@ class SceneGraph:
             track_id=track_id,
             timestamp=float(timestamp),
             frame_index=int(frame_index),
+            bbox_xyxy=bbox_xyxy,
         )
 
         bbox_area = 0.0
@@ -626,6 +690,7 @@ class SceneGraph:
             "edges": self.edges,
             "settings": {
                 "merge_threshold_m": self.merge_threshold_m,
+                "reject_disjoint_tracks": self.reject_disjoint_tracks,
                 "max_observations_per_node": self.max_observations_per_node,
                 "keyframes_per_node": self.keyframes_per_node,
                 "dynamic_update_alpha": self.dynamic_update_alpha,
@@ -643,6 +708,7 @@ class SceneGraph:
     def from_dict(cls, data: dict[str, Any]) -> "SceneGraph":
         settings = dict(data.get("settings", {}))
         allowed = {
+            "reject_disjoint_tracks",
             "merge_threshold_m",
             "max_observations_per_node",
             "keyframes_per_node",

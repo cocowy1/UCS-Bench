@@ -405,6 +405,7 @@ class DirectMe:
         graph = SceneGraph(
             reference_frame=config.world.reference_frame,
             merge_threshold_m=config.mapping.merge_threshold_m,
+            reject_disjoint_tracks=config.mapping.reject_disjoint_tracks,
         )
         return cls(config=config, graph=graph, generator=generator or RuleBasedAnswerGenerator())
 
@@ -421,6 +422,7 @@ class DirectMe:
         graph = SceneGraph(
             reference_frame=config.world.reference_frame,
             merge_threshold_m=config.mapping.merge_threshold_m,
+            reject_disjoint_tracks=config.mapping.reject_disjoint_tracks,
         )
         generator = QwenVLGenerator(
             model_path=model_path,
@@ -443,6 +445,7 @@ class DirectMe:
         graph = SceneGraph(
             reference_frame=config.world.reference_frame,
             merge_threshold_m=config.mapping.merge_threshold_m,
+            reject_disjoint_tracks=config.mapping.reject_disjoint_tracks,
         )
         generator = InternVLGenerator(
             model_path=model_path,

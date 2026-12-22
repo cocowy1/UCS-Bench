@@ -47,6 +47,8 @@ class FramePerception:
     # copy of the frame. ``None`` means depth and intrinsics are already in
     # image pixels. See ``directme.geometry.unprojection``.
     image_to_depth: np.ndarray | None = None
+    # Optional original for the viewer's raw-depth comparison only.
+    unmasked_depth: np.ndarray | None = field(default=None, repr=False)
 
 
 @dataclass

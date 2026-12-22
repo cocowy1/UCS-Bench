@@ -313,6 +313,7 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
         "config": {
             "questions": args.qa_dir or args.questions,
             "graphs_dir": args.graphs_dir,
+            **({"causal_snapshots": True} if getattr(args, "causal_snapshots", False) else {}),
             "frames_root": args.frames_root or None,
             "max_image_size": args.max_image_size,
             "max_new_tokens": args.max_new_tokens,
@@ -330,11 +331,15 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
             "frame_fallback": not args.no_frame_fallback,
             "count_letter_debias": args.count_letter_debias,
             "count_logit_center": args.count_logit_center,
+            **({"synthetic_count_offsets": list(args.frozen_count.bias)}
+               if getattr(args, "frozen_count", None) is not None else {}),
+            "count_retrieval_bypass": args.count_retrieval_bypass,
             "prompt_temporal_history": args.prompt_temporal_history,
             "count_extrapolate": args.count_extrapolate,
             "prompt_object_relations": args.prompt_object_relations,
             "prompt_discovery_order": args.prompt_discovery_order,
             "prompt_node_ids": args.prompt_node_ids,
+            "event_time_anchor": args.event_time_anchor,
             "clip_rerank": not args.no_clip_rerank,
             "clip_model": None if args.no_clip_rerank else args.clip_model,
             "input_fps": args.input_fps,
@@ -345,14 +350,15 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
 
 
 def _matches_settings(saved, settings):
-    """Accept the original experiment's two extra switches only when disabled."""
-    config = saved["config"].copy()
-    for name in ("event_time_anchor", "count_retrieval_bypass"):
-        if config.get(name) is False:
-            del config[name]
-    return config == settings["config"] and all(
-        saved[k] == settings[k] for k in ("model", "backend")
-    )
+    """Treat absent legacy switches as disabled, never discard enabled switches."""
+    def normalized(report):
+        config = report["config"].copy()
+        for name in ("event_time_anchor", "count_retrieval_bypass"):
+            if config.get(name) is False:
+                del config[name]
+        return report["model"], report["backend"], config
+
+    return normalized(saved) == normalized(settings)
 
 
 def _restore_raw_answers(rows):
@@ -422,9 +428,26 @@ def run(args: argparse.Namespace) -> int:
         prepare_question_evidence,
     )
 
+    from directme.mapping.causal_snapshots import read_prefix, snapshot_path
+    if args.causal_snapshots and (args.input_fps != 1 or args.no_strict_causal or args.allow_missing_graphs
+                                  or args.no_enhanced_retrieval or args.no_frame_fallback or not args.frames_root):
+        raise SystemExit("Snapshots require complete 1 Hz inputs, strict causal enhanced retrieval and RGB fallback")
     # 1. Questions and graphs. Both are checked before anything is put on a GPU.
     if args.qa_dir and args.questions:
         raise SystemExit("pass either --qa_dir or --questions, not both")
+    args.frozen_count = None
+    if args.synthetic_count_probes:
+        from directme.eval.stream_count import FrozenCount, prefix_graph
+
+        if (args.backend != "transformers" or args.count_logit_center or args.merge_shards
+                or args.no_strict_causal or args.no_enhanced_retrieval or args.no_clean_prior
+                or args.no_frame_fallback or not args.frames_root or args.input_fps != 1):
+            raise SystemExit("Synthetic calibration requires local Transformers, strict causal "
+                             "1 fps frames, enhanced retrieval and clean prior, without batch fitting")
+        probes = json.loads(args.synthetic_count_probes.read_text(encoding="utf-8"))
+        args.frozen_count = FrozenCount.from_probes(probes["text"], probes["gray"], probes["seed"])
+        args.count_letter_debias = False
+    checked = args.frozen_count is not None or args.count_logit_center
     if args.count_logit_center and (not args.count_letter_debias or args.backend != "transformers"):
         raise SystemExit("--count-logit-center needs local Transformers and count letter logits")
     if args.merge_shards and (not args.count_logit_center or args.shard or args.limit or args.resume):
@@ -463,6 +486,12 @@ def run(args: argparse.Namespace) -> int:
         if not args.allow_missing_graphs:
             raise SystemExit("build the missing graphs (see the README) or pass --allow-missing-graphs "
                              "to evaluate the rest only")
+    if args.causal_snapshots:
+        for vid, group in groups.items():
+            for row in group:
+                path = snapshot_path(graph_paths[vid], row["timestamp"])
+                if not path.is_file():
+                    raise FileNotFoundError(path)
     if args.frames_root:
         absent = sorted(vid for vid in groups if not (Path(args.frames_root) / vid).is_dir())
         if absent:
@@ -474,17 +503,18 @@ def run(args: argparse.Namespace) -> int:
     done: set[tuple] = set()
     if args.resume and Path(args.out).is_file():
         checkpoint = json.loads(Path(args.out).read_text(encoding="utf-8"))
-        if args.count_logit_center:
+        if checked or args.causal_snapshots or checkpoint.get("config", {}).get("causal_snapshots") or "synthetic_count_offsets" in checkpoint.get("config", {}):
             settings = build_report(args, [], {})
             if not _matches_settings(checkpoint, settings):
                 raise ValueError("Resume configuration mismatch")
         previous = checkpoint.get("predictions", [])
-        if args.count_logit_center:
+        if checked:
             expected = {question_key(r) for group in groups.values() for r in group}
             keys = {question_key(r) for r in previous}
             if len(keys) != len(previous) or not keys <= expected:
                 raise ValueError("Resume shard mismatch or duplicate questions")
-            _restore_raw_answers(previous)
+            if args.count_logit_center:
+                _restore_raw_answers(previous)
         results = list(previous)
         done = {question_key(r) for r in previous}
         print(f"[resume] {len(done)} answered questions found in {args.out}")
@@ -519,14 +549,16 @@ def run(args: argparse.Namespace) -> int:
         todo = [r for r in video_rows if question_key(r) not in done]
         if not todo:
             continue
-        graph = load_graph(graph_paths[vid], None)
+        graph = None if args.causal_snapshots else load_graph(graph_paths[vid], None)
         image_feat_cache: dict = {}
         label_feat_cache: dict = {}
         for r in todo:
             answered += 1
+            if args.causal_snapshots:
+                graph = read_prefix(graph_paths[vid], vid, r["timestamp"])
             try:
                 evidence = prepare_question_evidence(
-                    graph,
+                    prefix_graph(graph, r["timestamp"]) if args.frozen_count else graph,
                     {"question": r["question"], "options": r["options"],
                      "question_timestamps": r["timestamp"], "video_uid": vid},
                     language=args.language,
@@ -550,12 +582,17 @@ def run(args: argparse.Namespace) -> int:
                     object_relations=args.prompt_object_relations,
                     discovery_order=args.prompt_discovery_order,
                     node_ids=args.prompt_node_ids,
+                    event_time_anchor=args.event_time_anchor,
+                    count_retrieval_bypass=args.count_retrieval_bypass,
                 )
                 images = _load_frames(evidence["frame_paths"])
-                if args.count_logit_center:
+                if checked or args.causal_snapshots:
                     times = evidence.get("frame_timestamps_s")
                     if not images or len(images) != len(evidence["frame_paths"]):
                         raise ValueError("Missing or unreadable visual evidence")
+                    if (args.frozen_count or args.causal_snapshots) and (not times or len(times) != len(images)
+                                              or times != sorted(set(times)) or times[0] < 0):
+                        raise ValueError("Invalid evidence timestamps")
                     if times and not args.no_strict_causal and max(times) > r["timestamp"] + 1e-6:
                         raise ValueError("Post-question frame in strict causal evaluation")
                 # Letter logits are captured only on number-word counting
@@ -563,25 +600,30 @@ def run(args: argparse.Namespace) -> int:
                 # evaluator's run_query (the correction itself runs once the
                 # whole run exists to fit the five letter utilities).
                 letter_logits = None
-                if (args.count_letter_debias and wants_count(r)
+                if ((checked or args.count_letter_debias) and wants_count(r)
                         and five_number_options(r["options"]) is not None):
                     raw_answer, letter_logits = vlm.answer(
                         evidence["prompt"], images, return_letter_scores=True)
-                    if args.count_logit_center and not letter_logits:
+                    if checked and not letter_logits:
                         raise ValueError("Missing first-step count logits")
                 else:
                     raw_answer = vlm.answer(evidence["prompt"], images)
             except Exception as exc:
+                if args.causal_snapshots:
+                    raise
                 errors += 1
                 print(f"[error] {vid} qid={r.get('qid')} {r['question']!r}: {exc}", file=sys.stderr)
                 traceback.print_exc()
                 continue
 
             predicted = parse_option_from_answer(raw_answer)
-            if args.count_logit_center and predicted not in r["options"]:
+            if checked and predicted not in r["options"]:
                 errors += 1
                 print(f"[error] invalid prediction for {r['qid']}", file=sys.stderr)
                 continue
+            raw_letter = predicted
+            if args.frozen_count:
+                predicted = args.frozen_count.predict(r["question"], r["options"], raw_letter, letter_logits)
             gt = r.get("answer_label") or ""
             correct = (predicted == gt) if gt else None
             results.append({
@@ -597,12 +639,15 @@ def run(args: argparse.Namespace) -> int:
                 "raw_answer": raw_answer,
                 "correct": correct,
                 "num_keyframes": len(images),
-                **({"frame_timestamps_s": times} if args.count_logit_center else {}),
+                **({"frame_timestamps_s": times} if checked or args.causal_snapshots else {}),
+                **({"predicted_label_nodebias": raw_letter,
+                    "correct_nodebias": (raw_letter == gt) if gt else None} if args.frozen_count else {}),
                 "num_graph_keyframes": evidence["num_graph_keyframes"],
                 "num_fallback_keyframes": evidence["num_fallback_keyframes"],
                 "matched_count": evidence["matched_count"],
                 "reachable_count": evidence["reachable_count"],
                 "zero_retrieval": evidence["zero_retrieval"],
+                "count_bypass": evidence.get("count_bypass", False),
                 "letter_logits": letter_logits,
             })
             if args.limit and answered >= args.limit:
@@ -626,7 +671,12 @@ def run(args: argparse.Namespace) -> int:
     # whole run is available, so the summary below reflects corrected labels.
     debias_meta = None
     extra = {}
-    if args.count_logit_center:
+    if args.frozen_count:
+        extra["raw_summary"] = _summarise([dict(r, correct=r["correct_nodebias"]) for r in results])
+        extra["synthetic_count"] = {"n_scored": sum(r["letter_logits"] is not None for r in results),
+                                    "n_changed": sum(r["predicted_label_nodebias"] != r["predicted_label"]
+                                                     for r in results)}
+    elif args.count_logit_center:
         from directme.eval.count_center import apply_count_center
 
         extra["raw_summary"] = _summarise(results)
@@ -699,6 +749,8 @@ def build_parser() -> argparse.ArgumentParser:
     inp.add_argument("--frames-root", default="",
                      help="root of the extracted 1-fps frames (<root>/<uid>/frame_XXXXXX.png); "
                           "used to re-locate keyframe paths and to select frames")
+    inp.add_argument("--causal-snapshots", action="store_true",
+                     help="Require a graph snapshot saved before processing any post-question frame")
     inp.add_argument("--input-fps", type=float, default=1.0, help="fps of the extracted frames")
     inp.add_argument("--language", default="en", choices=["en", "zh"])
     inp.add_argument("--out", default="results/ucsbench_eval.json", help="output JSON report")
@@ -706,6 +758,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="evaluate the videos that have a scene graph instead of stopping")
 
     ev = p.add_argument_group("evaluation")
+    ev.add_argument("--synthetic-count-probes", type=Path, metavar="FILE",
+                    help="freeze the text and gray probes from tools.make_count_probes before "
+                         "loading questions. Calibrate one answer at a time, without batch fitting.")
     ev.add_argument("--count-logit-center", action="store_true",
                     help="replace legacy calibration with leave-one-video-out mean logit subtraction. "
                          "Shards store raw answers until --merge-shards runs.")
@@ -760,6 +815,20 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--no-count-letter-debias", dest="count_letter_debias",
                     action="store_false",
                     help="disable the count-letter debias correction")
+    rt.add_argument("--count-retrieval-bypass", dest="count_retrieval_bypass",
+                    action="store_true",
+                    help="experimental: counting questions (the parser's wants_count gate) skip the "
+                         "object retrieval and are answered from the chronological frames — recent "
+                         "anchors + temporal backbone + CLIP-reranked fill, no graph keyframes and no "
+                         "appearance windows; the prior keeps the ego trajectory summary. Measured on "
+                         "UCS-Bench v20 (Qwen3-VL-8B, the 2245 counting questions, debias refitted over "
+                         "the whole run on both sides): COUNT 40.85%% -> 40.45%% (-0.40pp, 74/65, "
+                         "McNemar p=0.50), benchmark 49.26%% -> 49.15%%; before any debias 36.26%% -> "
+                         "35.68%% (-0.58pp, p=0.27). The graph keyframes are what helps: without them "
+                         "the 1162 questions that were shown them lose 1.46pp, the Object Category Recall "
+                         "counting questions 5.16pp (p=0.008). Zero-retrieval counting questions scoring "
+                         "above matched ones is a property of those questions, not a gain this switch "
+                         "unlocks. Off by default; not part of the reported configuration.")
     rt.add_argument("--prompt-temporal-history", dest="prompt_temporal_history",
                     action="store_true",
                     help="experimental (P0): for past-moment questions, append the matched objects' "
@@ -784,6 +853,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="experimental (P6): list prior items in first-seen order with their entity "
                          "node ids (ids increase with first detection time), making discovery order "
                          "readable to any ordering question. Off by default.")
+    rt.add_argument("--event-time-anchor", dest="event_time_anchor",
+                    action="store_true",
+                    help="experimental (P7): on past-event questions whose moment the graph can pin "
+                         "down (a visited place, or an object's own observations), render the prior's "
+                         "bearings/distances from the observation nearest that moment instead of the "
+                         "question-time projection. Off by default.")
     rt.add_argument("--no-frame-fallback", action="store_true",
                     help="disable the original-frame fallback (v0.6) and frame filling (v0.7)")
     rt.add_argument("--clip-model", default="ckpts/clip-vit-base-patch32",

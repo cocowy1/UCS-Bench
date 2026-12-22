@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DirectMe · Evidence review</title>
+<style>
+body{font:16px/1.6 system-ui;background:#101924;color:#eef5fd;max-width:1120px;margin:4vh auto;padding:2vw}
+select,button{padding:.7em;background:#203449;color:inherit;border:1px solid #4a6577;border-radius:6px;max-width:100%;font:inherit}
+#frames{display:flex;gap:8px;overflow:auto}img{height:220px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#172535;padding:18px}h2{color:#6ee3c6}
+</style>
+<h1>DirectMe · Evidence review</h1>
+<label>Evaluation <select id="run"></select></label>
+<label><input type="checkbox" id="wrong"> Errors only</label>
+<p><select id="item" aria-label="Question"></select></p>
+<div role="status" id="status"></div><div id="frames"></div>
+<h2>Retrieved prompt</h2><pre id="prompt"></pre>
+<h2>Recorded result</h2><pre id="record"></pre>
+<script src="workbench.js"></script></html>

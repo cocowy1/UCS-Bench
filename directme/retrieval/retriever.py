@@ -469,6 +469,34 @@ class GraphRetriever:
             place_visit_timeline=place_visit_timeline,
         )
 
+    def empty_context(
+        self,
+        question: str,
+        current_pose: SE3,
+        intent: QueryIntent,
+        as_of_timestamp: float | None = None,
+    ) -> RetrievedContext:
+        """A context with nothing retrieved: the ego/place timelines only.
+
+        For a question that is answered from the chronological frames alone (the
+        counting bypass). The timelines are cut at ``as_of_timestamp`` exactly
+        as ``retrieve`` cuts them, so the ego trajectory summary is unchanged.
+        """
+        t_q = float(as_of_timestamp) if as_of_timestamp is not None else None
+        ego_pose_timeline = list(self.graph.metadata.get("ego_pose_timeline", []))
+        place_visit_timeline = list(self.graph.metadata.get("place_visit_timeline", []))
+        if t_q is not None and self.strict_causal:
+            ego_pose_timeline = _truncate_timeline(ego_pose_timeline, t_q)
+            place_visit_timeline = _truncate_timeline(place_visit_timeline, t_q)
+
+        return RetrievedContext(
+            question=question,
+            intent=intent,
+            current_pose=current_pose,
+            ego_pose_timeline=ego_pose_timeline,
+            place_visit_timeline=place_visit_timeline,
+        )
+
     def _score_node(
         self,
         node: EntityNode,

@@ -27,13 +27,22 @@ sys.path.insert(0, os.getcwd())
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--qa_dir", default="/data/ywang/dataset/SpatialMemory/MC_QAs_v20")
-    parser.add_argument("--graph_root", default="/data/ywang/my_projects/VideoUnderstanding/runs/ucsbench_perception_graphs")
-    parser.add_argument("--frames_root", default="/data/ywang/dataset/SpatialMemory/data_frames_1fps")
+    parser.add_argument("--reject-disjoint-tracks", action=argparse.BooleanOptionalAction, default=True,
+                        help="Keep disjoint detections with different IDs in separate nodes.")
+    parser.add_argument("--qa_dir", default="data/UCS-Bench/dataset/QAs")
+    parser.add_argument("--graph_root", default="../runs/ucsbench_perception_graphs")
+    parser.add_argument("--frames_root", default="data/UCS-Bench/data_frames_1fps")
     parser.add_argument("--uids_file", default="", help="optional: file with one uid per line (default: auto-detect missing)")
     parser.add_argument("--limit", type=int, default=0, help="stop after N videos (0 = all)")
     parser.add_argument("--perception_device", default="cuda")
     parser.add_argument("--perception_chunk_size", type=int, default=300)
+    parser.add_argument(
+        "--chunk_overlap_frames", type=int, default=None,
+        help="frames at the end of a chunk that the next chunk's DA3 inference sees again, from which it takes the "
+             "stream's scale and pose (default: MappingConfig.chunk_overlap_frames, 3). 0 pins every chunk on one "
+             "camera pose in its own unit, the old behaviour: the camera motion between two chunks was dropped and "
+             "the chunks' units disagreed by up to 1.4x",
+    )
     parser.add_argument("--detection_stride", type=int, default=1)
     parser.add_argument("--score_threshold", type=float, default=0.15)
     parser.add_argument("--class_limit", type=int, default=300)
@@ -54,7 +63,19 @@ def main() -> None:
              "scene_graph.json is saved after every chunk, so with a marker a graph left behind by an "
              "interrupted run is rebuilt instead of being skipped as finished",
     )
+    parser.add_argument("--seam_pnp", choices=("off", "gated", "always"), default="off",
+                        help="Validate and refine the first new pose of consecutive overlapping chunks")
+    parser.add_argument("--valid_region_mask", action="store_true",
+                        help="Exclude narrow RGB padding from mapping depth")
+    parser.add_argument("--retry_geometry", action="store_true",
+                        help="Retry translation jumps using two overlapping DA3 depth windows")
+    parser.add_argument("--prefix_schedule", type=Path,
+                        help="Timestamp-only JSON from tools.audit_mapping. Use a fresh graph root.")
     args = parser.parse_args()
+    from directme.mapping.causal_snapshots import save_prefix, windows
+    schedule = json.loads(args.prefix_schedule.read_text()) if args.prefix_schedule else None
+    if schedule is not None and (args.input_fps != 1 or args.max_perception_frames):
+        parser.error("Prefix builds require full 1 Hz input")
 
     # NOTE: deliberately do NOT import directme.eval.eval_ucsbench here — its
     # module body sets os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0"), which
@@ -88,7 +109,7 @@ def main() -> None:
         _make_video_frames,
         _load_classes_from_yaml,
     )
-    from directme.config import DirectMeConfig
+    from directme.config import DirectMeConfig, MappingConfig
     import torch
 
     repo = Path.cwd()
@@ -111,6 +132,14 @@ def main() -> None:
             u for u in uids
             if not os.path.exists(os.path.join(args.graph_root, u, "directme_mapping_run", "scene_graph.json"))
         )
+    if schedule is not None:
+        if not args.uids_file:
+            missing = sorted(schedule)
+        for uid in missing:
+            if uid not in schedule or not schedule[uid] or Path(uid).name != uid or uid in (".", ".."):
+                parser.error("Missing or invalid video in prefix schedule")
+            if (Path(args.graph_root) / uid / "directme_mapping_run").exists():
+                parser.error("Prefix builds require a fresh output directory for every selected video")
     if args.limit:
         missing = missing[: args.limit]
     total_frames = sum(
@@ -178,11 +207,23 @@ def main() -> None:
                     tracker=SimpleIoUAppearanceTracker(), detection_stride=args.detection_stride,
                 )
                 backend.tracker = fresh_tracker
-                engine = OfflineMappingEngine(
-                    backend=backend, config=DirectMeConfig(run_dir=str(graph_json.parent)),
+                mapping = (
+                    MappingConfig() if args.chunk_overlap_frames is None
+                    else MappingConfig(chunk_overlap_frames=args.chunk_overlap_frames)
                 )
-                for cid, start in enumerate(range(0, len(frames), chunk)):
-                    engine.process_chunk(frames[start:start + chunk], chunk_id=cid)
+                mapping.reject_disjoint_tracks = args.reject_disjoint_tracks
+                mapping.valid_region_mask = args.valid_region_mask
+                mapping.retry_geometry = args.retry_geometry
+                mapping.seam_pnp = args.seam_pnp
+                engine = OfflineMappingEngine(
+                    backend=backend, config=DirectMeConfig(run_dir=str(graph_json.parent), mapping=mapping),
+                )
+                batches = (windows(frames, chunk, schedule[uid]) if schedule is not None else
+                           ((frames[i:i+chunk], ()) for i in range(0, len(frames), chunk)))
+                for cid, (batch, cutoffs) in enumerate(batches):
+                    engine.process_chunk(batch, chunk_id=cid)
+                    for cutoff in cutoffs:
+                        save_prefix(graph_json, engine.graph, uid, cutoff, batch[-1].index)
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                 break
@@ -216,8 +257,19 @@ def main() -> None:
             f"(graph exists: {graph_json.exists()}, chunk={chunk}{', OOM-ABORTED' if oom_aborted else ''})  "
             f"overall {rate:.2f} f/s  ETA {eta_h:.1f} h", flush=True,
         )
+        if not oom_aborted and graph_json.exists():
+            quality = engine.graph.metadata["mapping_quality"]
+            covered = sum(c["accepted"] for c in quality)
+            (graph_json.parent / "mapping_quality.json").write_text(json.dumps(
+                dict(requested=len(frames), covered=covered, chunks=quality), indent=2))
+            if covered != len(frames):
+                print(f"[build] {uid} INCOMPLETE: {covered}/{len(frames)} poses", flush=True)
+                continue
         if done_file is not None and graph_json.exists() and not oom_aborted:
-            done_file.write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S')} chunk={chunk} frames={len(frames)}\n")
+            done_file.write_text(
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} chunk={chunk} frames={len(frames)} "
+                f"overlap={engine.config.mapping.chunk_overlap_frames}\n"
+            )
 
     print(f"[build] ALL DONE: {len(missing)} videos, {frames_done} frames, {time.time()-t0:.0f}s", flush=True)
 

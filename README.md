@@ -18,6 +18,14 @@ UCS-Bench is a benchmark and codebase for evaluating **user-centric continual sp
 
 This repository contains **DirectMe**, a spatial-memory-based video understanding framework that builds metric 3D scene graphs from egocentric videos and performs spatial question answering through structured retrieval.
 
+## Live mapping and replay
+
+Run `python -m directme.demo.online_web --toy` from the checkout and open
+http://127.0.0.1:18766/. See the [viewer guide](directme/demo/online_web/README.md)
+for streaming, question playback and map settings. For evaluation files containing
+a details array, launch `python -m directme.demo.debug_server` and open
+http://127.0.0.1:8788/workbench.html.
+
 ## News
 
 * **One-command reproduction:** `bash reproduce_ucsbench.sh --smoke` verifies the

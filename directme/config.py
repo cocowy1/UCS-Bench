@@ -33,7 +33,21 @@ class MappingConfig:
     semantic_embedding_min_similarity: float = 0.30
     track_match_max_gap_frames: int = 5
     track_match_max_jump_m: float = 2.0
+    reject_disjoint_tracks: bool = True
     max_per_frame_jump_m: float = 5.0
+    # Place each chunk's first frame on the previous chunk's last pose. Turn
+    # off for a backend whose poses already share one frame over the whole
+    # stream (e.g. a whole-video SCAL3R result read in chunks).
+    reanchor_chunks: bool = True
+    # Frames at the end of a chunk that the next chunk's depth + pose inference
+    # sees again, so that it continues the stream in the stream's frame and
+    # unit instead of being pinned on one pose in its own (which dropped the
+    # camera motion between the two chunks and left their units disagreeing;
+    # see directme.geometry.chunk_alignment). 0 disables it; only backends
+    # with ``sees_overlap_frames`` (DA3) honour it.
+    chunk_overlap_frames: int = 3
+    seam_pnp: str = "off"  # off, gated (poor reprojection), always (ablation)
+    retry_geometry: bool = False  # retry a rejected DA3 batch once in two overlapping windows
     place_radius_m: float = 3.0
     place_min_members: int = 1
 
@@ -49,6 +63,8 @@ class MappingConfig:
     drift_warning_translation_m: float = 100.0
     drift_warning_rejection_ratio: float = 0.10
     drift_warning_rotation_deg: float = 90.0
+    valid_region_mask: bool = False
+    voxel_size_m: float = 0.0  # Positive enables fusion and full observation history.
 
 
 @dataclass

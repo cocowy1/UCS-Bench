@@ -213,6 +213,7 @@ class SqliteSceneGraphStore:
             "semantic_embedding_min_similarity",
             "track_match_max_gap_frames",
             "track_match_max_jump_m",
+            "reject_disjoint_tracks",
             "label_merge_thresholds_m",
         }
         graph = SceneGraph(

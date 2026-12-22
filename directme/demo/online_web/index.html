@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DirectMe · Spatial memory</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header><b><i>◈</i> DirectMe</b><span>Spatial memory</span><strong id="mode">Connecting</strong><small id="status"></small></header>
+<main>
+<aside>
+<h2>Perception</h2>
+<figure><img hidden alt="Camera"><label>01 &nbsp; RGB</label></figure>
+<figure><img hidden alt="Depth"><label>02 &nbsp; DEPTH</label></figure>
+<figure><img hidden alt="Tracking"><label>03 &nbsp; TRACKS</label></figure>
+</aside>
+<section>
+<nav><h2>World map</h2><button id="graph" class="on">Graph</button><button id="cloud" class="on">Points</button><button id="level" class="on" aria-pressed="true">Level floor</button><button id="manual">3-point level</button><button id="reset">Reset view</button></nav>
+<div id="stage"><canvas></canvas><div id="segment" hidden></div><div id="plane"></div><div id="hint">Drag to orbit · Scroll to zoom</div><div id="legend">● Objects &nbsp; <em title="The cone base marks the camera position. The tip points forward.">━ Camera path</em></div></div>
+<footer><button id="play">Pause</button><input aria-label="Timeline" id="seek" type="range" min="0" max="0" value="0"><output id="clock">0.0 s</output><select id="speed" aria-label="Playback speed"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>×</footer>
+</section>
+<article>
+<form id="qa" hidden>
+<div class="row"><h2>Qwen3-VL</h2><span id="anchor"></span></div>
+<div class="tabs"><button type="button" id="liveTab" class="on">Live Q&A</button><button type="button" id="dataTab">Dataset QA</button></div>
+<div id="bank" hidden>
+<div id="library" hidden>
+<div class="row"><h2>UCS-Bench</h2><small id="total"></small></div>
+<input id="filterVideo" type="search" placeholder="Search video IDs" aria-label="Search video IDs">
+<select id="video" aria-label="Select a video"></select>
+<select id="pick" aria-label="Select a question for this video"></select>
+<div id="preview"></div>
+<button type="button" id="loadClip">Load question and map</button>
+<div id="loading" role="status"></div>
+</div>
+<select id="topic" aria-label="Select a dataset question"></select>
+<div id="scope"></div><div id="stem"></div><div id="choices"></div>
+</div>
+<div class="row"><input id="question" maxlength="500" required placeholder="What can you see?" aria-label="Ask about this view"><button id="ask">Ask</button></div>
+<div id="answer" aria-live="polite">Answers use the current view and earlier scene memory.</div>
+<div id="reason" hidden><h3>Model explanation</h3><div id="explanation"></div></div>
+<small id="evidence"></small>
+<details id="prompts" hidden><summary>View model prompts</summary>
+<h3>System</h3><pre id="system"></pre><h3>User</h3><pre id="prompt"></pre></details>
+<div id="history"></div>
+</form>
+<h2>Scene memory</h2><div id="stats"></div>
+<button id="fusion" type="button" hidden></button>
+<div id="fusionStats" hidden></div>
+<button id="border" type="button" hidden></button>
+<div id="quality" hidden></div>
+
+<div class="row"><h2>Object explorer</h2><button id="multi" hidden title="Show objects observed in at least two frames">2+ frames</button></div><input type="search" id="search" placeholder="Find a label or ID" aria-label="Find objects">
+<div id="detail">Select an object to locate it.</div><div id="observationLog" hidden></div><div id="list"></div>
+</article>
+</main><script src="/app.js"></script></body></html>

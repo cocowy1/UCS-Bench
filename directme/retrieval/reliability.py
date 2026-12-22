@@ -207,7 +207,9 @@ def position_as_of(
     if pts.ndim != 2 or len(pts) == 0:
         return None
     if bool(node.attributes.get("is_movable", False)):
-        return pts[-1].reshape(3)
+        # Replayed or merged observations can arrive out of timestamp order.
+        latest = max(range(len(kept)), key=lambda i: (kept[i][0].timestamp, kept[i][0].frame_index, i))
+        return pts[latest].reshape(3)
     weights = np.asarray(
         [
             max(1e-6, float(o.confidence if o.confidence is not None else 1.0))
