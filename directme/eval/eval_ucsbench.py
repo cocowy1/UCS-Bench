@@ -665,7 +665,14 @@ def build_directme_prior_text(
     object_relations: bool = False,
     discovery_order: bool = False,
     node_ids: bool = False,
+    query_time_s: float | None = None,
 ) -> str:
+    def observation_age(item):
+        last = item.get("last_seen_s")
+        if query_time_s is None or last is None or last > query_time_s:
+            return ""
+        return f", last observed at {last:g}s, last seen {query_time_s - last:g}s before the question"
+
     def _relations_section() -> str | None:
         """P4: object-to-object distances from the graph's co-observation edges."""
         if not object_relations or wants_count:
@@ -815,6 +822,7 @@ def build_directme_prior_text(
                 seen_txt = ""
                 if it.get("first_seen_s") is not None and it.get("last_seen_s") is not None:
                     seen_txt = f", seen {it['first_seen_s']:.0f}-{it['last_seen_s']:.0f}s ({it.get('obs_count', 1)} obs)"
+                seen_txt += observation_age(it)
                 nl = _strip_reach_clause(it.get("natural_language", ""))
                 reach_note = " — judge arm's-reach directly from the final visual frames" if is_reach else ""
                 id_txt = ""
@@ -898,7 +906,7 @@ def build_directme_prior_text(
                     f"relation={it.get('relation')}, "
                     f"distance={it.get('distance_m'):.2f}m, "
                     f"reachable={it.get('reachable')}"
-                    f"{seen_txt}{rel_txt}{tag}, "
+                    f"{seen_txt}{observation_age(it)}{rel_txt}{tag}, "
                     f"description={it.get('natural_language')}"
                 )
             sections.append("\n".join(lines))
@@ -1121,12 +1129,14 @@ def retrieve_spatial_context(
             if (not strict_causal) or float(o.timestamp) <= ts_s
         ]
         obs_ts = [float(o.timestamp) for o in causal_obs]
+        # Use the very same query-time anchor that was projected for this item.
+        world_point = current_pose.transform_points(it.egocentric["p_cam"])
         spatial_items.append(
             {
                 "node_id":          it.node.node_id,
                 "label":            it.node.semantic_label,
                 "color":            it.node.attributes.get("color"),
-                "p_world":          [round(v, 3) for v in it.node.p_world.tolist()],
+                "p_world":          [round(v, 3) for v in world_point.tolist()],
                 "relation":         it.egocentric["relation"],
                 "distance_m":       it.egocentric["distance_m"],
                 "reachable":        it.egocentric["reachable"],
@@ -1345,6 +1355,7 @@ def build_question_prior(
     object_relations: bool = False,
     discovery_order: bool = False,
     node_ids: bool = False,
+    query_time_s: float | None = None,
 ) -> tuple[str, bool]:
     """Prior text for the MC prompt, and whether the bearing-question exception applied."""
     from directme.retrieval.retriever import summarize_ego_trajectory
@@ -1357,8 +1368,13 @@ def build_question_prior(
     # Bearing questions keep the v0.7 prior + prior-first template under
     # --clean_prior; every other question type gets the v0.8 treatment.
     bearing_first = typed_prior and clean_prior and _is_bearing_question(question) and not wants_count
+    use_time = query_time_s is not None and not wants_count and (
+        _is_bearing_question(question) or _is_relative_position_question(question)
+        or bool(re.search(r"\b(where|direction|relative|location|find|left|right)\b|哪里|在哪|方位|方向", question, re.I))
+    )
     prior_text = build_directme_prior_text(
         spatial_items,
+        query_time_s=query_time_s if use_time else None,
         max_items=32,
         enhanced=enhanced_retrieval,
         clean_prior=clean_prior and not bearing_first,
@@ -1370,6 +1386,13 @@ def build_question_prior(
         discovery_order=discovery_order,
         node_ids=node_ids,
     )
+    if use_time and prior_text.strip():
+        prior_text = (
+            f"Current time (question): {query_time_s:g}s. Observation intervals do not imply continuous visibility. "
+            "Use the final viewpoint at question time for current directions, the requested moment for past events, "
+            "and the named reference object for object-relative directions. "
+            "Do not copy an earlier image direction into the final view.\n" + prior_text
+        )
     return prior_text, bearing_first
 
 
@@ -1574,7 +1597,9 @@ def prepare_question_evidence(
     discovery_order: bool = False,
     node_ids: bool = False,
     event_time_anchor: bool = False,
+    time_view_prior: bool = False,
     count_retrieval_bypass: bool = False,
+    paired_prompt: bool = False,
 ) -> dict[str, Any]:
     """Everything the VLM needs for one multiple-choice question except generation.
 
@@ -1621,6 +1646,7 @@ def prepare_question_evidence(
 
     prior_text, bearing_first = build_question_prior(
         question, spatial_items, ctx,
+        query_time_s=ts_s if time_view_prior else None,
         wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
         clean_prior=clean_prior, typed_prior=typed_prior,
         temporal_history=temporal_history,
@@ -1685,12 +1711,34 @@ def prepare_question_evidence(
         visual_first=clean_prior and not bearing_first,
         extra_rule=extra_rule,
     )
+    if paired_prompt:
+        if not time_view_prior:
+            raise ValueError("paired_prompt requires time_view_prior")
+        baseline_prior, _ = build_question_prior(
+            question, spatial_items, ctx,
+            wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
+            clean_prior=clean_prior, typed_prior=typed_prior,
+            temporal_history=temporal_history,
+            object_relations=object_relations,
+            discovery_order=discovery_order,
+            node_ids=node_ids,
+        )
+        baseline_prompt = build_mc_prompt_with_prior(
+            question=question,
+            options=options,
+            prior_text=baseline_prior,
+            timestamp_s=ts_s,
+            frame_timestamps_s=frame_ts_list,
+            visual_first=clean_prior and not bearing_first,
+            extra_rule=extra_rule,
+        )
     return {
         "question":            question,
         "options":             options,
         "language":            lang,
         "timestamp_s":         ts_s,
         "prompt":              prompt,
+        **({"baseline_prompt": baseline_prompt} if paired_prompt else {}),
         "frame_paths":         selected_paths,
         "frame_timestamps_s":  frame_ts_list,
         "prior_text":          prior_text,
@@ -1750,6 +1798,7 @@ def run_query(
     discovery_order: bool = False,
     node_ids: bool = False,
     event_time_anchor: bool = False,
+    time_view_prior: bool = False,
     count_retrieval_bypass: bool = False,
 ) -> dict[str, Any]:
     """Run the full retrieve-render-generate flow for a single UCS-Bench QA entry.
@@ -1843,6 +1892,7 @@ def run_query(
     if options:
         prior_text, bearing_first = build_question_prior(
             question, spatial_items, ctx,
+            query_time_s=ts_s if time_view_prior else None,
             wants_count=intent.wants_count, enhanced_retrieval=enhanced_retrieval,
             clean_prior=clean_prior, typed_prior=typed_prior,
             temporal_history=temporal_history,
@@ -2268,6 +2318,7 @@ def run_batch(
     discovery_order: bool = False,
     node_ids: bool = False,
     event_time_anchor: bool = False,
+    time_view_prior: bool = False,
     count_retrieval_bypass: bool = False,
 ) -> list[dict[str, Any]]:
     from collections import defaultdict
@@ -2308,6 +2359,7 @@ def run_batch(
                 discovery_order=discovery_order,
                 node_ids=node_ids,
                 event_time_anchor=event_time_anchor,
+                time_view_prior=time_view_prior,
                 count_retrieval_bypass=count_retrieval_bypass,
             )
             results.append(result)
@@ -2714,6 +2766,8 @@ def main():
                              "node ids (ids are assigned in first-detection order, verified concordant "
                              "with first-seen times), so any ordering question can read discovery order "
                              "directly. Untested; off by default.")
+    parser.add_argument("--time_view_prior", action=argparse.BooleanOptionalAction, default=False,
+                        help="Include elapsed time and reference-view instructions for spatial questions.")
     parser.add_argument("--event_time_anchor", action="store_true",
                         help="P7 (experimental): on past-event questions whose moment the graph can pin "
                              "down (a visited place, or an object's own observations), render the prior's "
@@ -2903,6 +2957,7 @@ def main():
             discovery_order=args.prompt_discovery_order,
             node_ids=args.prompt_node_ids,
             event_time_anchor=args.event_time_anchor,
+            time_view_prior=args.time_view_prior,
             count_retrieval_bypass=args.count_retrieval_bypass,
         )
 

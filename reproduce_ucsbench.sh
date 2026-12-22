@@ -31,6 +31,7 @@
 # README "Reproduction status" before opening an issue.
 #
 # Options:
+#   --time-view-prior     elapsed time and reference frame guidance for spatial questions
 #   --smoke               small end-to-end check (5 scene videos, ~50 questions)
 #   --data-dir DIR        root for downloads (default: data/UCS-Bench)
 #   --qa-dir DIR          existing UCS-Bench annotation directory (skip download)
@@ -115,6 +116,7 @@ while [ $# -gt 0 ]; do
         --limit) LIMIT=$2; shift ;;
         --resume) RESUME=1 ;;
         --shard) SHARD=$2; shift ;;
+        --time-view-prior) TIME_VIEW=1 ;;
         --count-logit-center) CENTER=1 ;;
         --clip-label-queries) LABEL_QUERIES=1 ;;
         --merge-shard) MERGE_INPUTS+=("$2"); shift ;;
@@ -128,6 +130,7 @@ done
 [ "$BACKEND" = transformers ] || [ -n "$BASE_URL" ] || die "--backend openai needs --base-url (e.g. http://localhost:8000/v1)"
 
 EXTRA_FLAGS=()
+if [[ "${TIME_VIEW:-0}" == 1 ]]; then EXTRA_FLAGS+=(--time-view-prior); fi
 if (( CENTER )); then
     [ "$BACKEND" = transformers ] || die "--count-logit-center requires transformers"
     EXTRA_FLAGS+=(--count-logit-center)

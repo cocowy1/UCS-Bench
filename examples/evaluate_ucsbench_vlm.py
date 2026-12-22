@@ -340,6 +340,7 @@ def build_report(args: argparse.Namespace, results: list[dict[str, Any]], extra:
             "prompt_discovery_order": args.prompt_discovery_order,
             "prompt_node_ids": args.prompt_node_ids,
             "event_time_anchor": args.event_time_anchor,
+            "time_view_prior": args.time_view_prior,
             "clip_rerank": not args.no_clip_rerank,
             "clip_model": None if args.no_clip_rerank else args.clip_model,
             "input_fps": args.input_fps,
@@ -353,7 +354,7 @@ def _matches_settings(saved, settings):
     """Treat absent legacy switches as disabled, never discard enabled switches."""
     def normalized(report):
         config = report["config"].copy()
-        for name in ("event_time_anchor", "count_retrieval_bypass"):
+        for name in ("event_time_anchor", "count_retrieval_bypass", "time_view_prior"):
             if config.get(name) is False:
                 del config[name]
         return report["model"], report["backend"], config
@@ -503,7 +504,7 @@ def run(args: argparse.Namespace) -> int:
     done: set[tuple] = set()
     if args.resume and Path(args.out).is_file():
         checkpoint = json.loads(Path(args.out).read_text(encoding="utf-8"))
-        if checked or args.causal_snapshots or checkpoint.get("config", {}).get("causal_snapshots") or "synthetic_count_offsets" in checkpoint.get("config", {}):
+        if args.time_view_prior or checkpoint.get("config", {}).get("time_view_prior") or checked or args.causal_snapshots or checkpoint.get("config", {}).get("causal_snapshots") or "synthetic_count_offsets" in checkpoint.get("config", {}):
             settings = build_report(args, [], {})
             if not _matches_settings(checkpoint, settings):
                 raise ValueError("Resume configuration mismatch")
@@ -583,6 +584,7 @@ def run(args: argparse.Namespace) -> int:
                     discovery_order=args.prompt_discovery_order,
                     node_ids=args.prompt_node_ids,
                     event_time_anchor=args.event_time_anchor,
+                    time_view_prior=args.time_view_prior,
                     count_retrieval_bypass=args.count_retrieval_bypass,
                 )
                 images = _load_frames(evidence["frame_paths"])
@@ -853,6 +855,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="experimental (P6): list prior items in first-seen order with their entity "
                          "node ids (ids increase with first detection time), making discovery order "
                          "readable to any ordering question. Off by default.")
+    rt.add_argument("--time-view-prior", action=argparse.BooleanOptionalAction, default=False,
+                    help="Include elapsed time and reference-view instructions for spatial questions.")
     rt.add_argument("--event-time-anchor", dest="event_time_anchor",
                     action="store_true",
                     help="experimental (P7): on past-event questions whose moment the graph can pin "
